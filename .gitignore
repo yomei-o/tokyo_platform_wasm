@@ -1,0 +1,7 @@
+.cache/
+bake/node_modules/
+bake/.cache/
+build/native/
+build/wasm/
+web/node_modules/
+.cache_scene.bin
