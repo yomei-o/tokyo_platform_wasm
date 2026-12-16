@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
+#include <cstdlib>
 
 namespace tp {
 
@@ -18,6 +20,9 @@ void Frame::resize(int W,int H) {
 
 namespace {
 
+float g_lodNear=getenv("TP_LOD")?(float)atof(getenv("TP_LOD")):14.f;
+bool g_flat=getenv("TP_FLAT")!=nullptr;
+bool g_noraster=getenv("TP_NORASTER")!=nullptr;
 float g_lut[256];
 struct LutInit{LutInit(){for(int i=0;i<256;i++){float c=i/255.f;g_lut[i]=c<=.04045f?c/12.92f:std::pow((c+.055f)/1.055f,2.4f);}}} g_lutInit;
 float g_lin[256];
@@ -43,8 +48,10 @@ inline Sample sampleTex(const Texture& t,float u,float v,float lod) {
   int x0=(int)std::floor(fx),y0=(int)std::floor(fy);
   float ax=fx-x0,ay=fy-y0;
   int x1=x0+1,y1=y0+1;
-  if(t.repeatS){x0=(x0%w+w)%w;x1=(x1%w+w)%w;}else{x0=std::clamp(x0,0,w-1);x1=std::clamp(x1,0,w-1);}
-  if(t.repeatT){y0=(y0%h+h)%h;y1=(y1%h+h)%h;}else{y0=std::clamp(y0,0,h-1);y1=std::clamp(y1,0,h-1);}
+  // u,v are in [0,1] here, so x0 is in [-1,w-1] and x1 in [0,w].
+  if(t.repeatS){if(x0<0)x0+=w;if(x1>=w)x1-=w;}else{x0=std::max(x0,0);x1=std::min(x1,w-1);}
+  if(t.repeatT){if(y0<0)y0+=h;if(y1>=h)y1-=h;}else{y0=std::max(y0,0);y1=std::min(y1,h-1);}
+  if(x0>=w)x0=w-1;if(y0>=h)y0=h-1;
   uint32_t p00=px[y0*w+x0],p10=px[y0*w+x1],p01=px[y1*w+x0],p11=px[y1*w+x1];
   const float* lut=t.srgb?g_lut:g_lin;
   float w00=(1-ax)*(1-ay),w10=ax*(1-ay),w01=(1-ax)*ay,w11=ax*ay;
@@ -59,19 +66,24 @@ inline Sample sampleTex(const Texture& t,float u,float v,float lod) {
 // Varyings, all divided by w before interpolation.
 enum { A_U,A_V,A_AR,A_AG,A_AB,A_DR,A_DG,A_DB,A_EM,A_LX,A_LY,A_LZ,NA };
 
-struct SV { float x,y,q; float a[NA]; };  // screen x,y, q=1/w, a = attr*q
+// Screen x,y, q=1/w and the source vertex (world position = vertex + offset).
+struct SV { float x,y,q; const Vtx* v; };
+
+const int TILE=16;
 
 struct DrawCtx {
   Frame* f;
-  const Material* mat;
   const Texture* tex;   // albedo
   const Texture* etex;  // emissive (may equal tex)
   const Shadow* shadow;
-  Vec3 emissive;
-  Vec3 fog;
+  Vec3 emissive,fog,off;
   float fogDensity;
   bool blend,additive,cutout,depthWrite,basic,useShadow;
   float alphaTest,opacity;
+  int y0,y1;            // band rows
+  uint8_t* tileDirty;
+  int tilesW;
+  long long* counters;  // tested, shaded, setups
 };
 
 inline float shadowAt(const Shadow& s,float lx,float ly,float lz) {
@@ -85,37 +97,52 @@ inline float shadowAt(const Shadow& s,float lx,float ly,float lz) {
   return (l00*(1-ax)+l10*ax)*(1-ay)+(l01*(1-ax)+l11*ax)*ay;
 }
 
+
+inline void vertexAttrs(const DrawCtx& c,const Vtx& v,float q,float* a) {
+  const float k=q*(1/2048.f);
+  a[A_U]=v.u*q;a[A_V]=v.v*q;
+  a[A_AR]=v.amb[0]*k;a[A_AG]=v.amb[1]*k;a[A_AB]=v.amb[2]*k;
+  a[A_DR]=v.dir[0]*k;a[A_DG]=v.dir[1]*k;a[A_DB]=v.dir[2]*k;
+  a[A_EM]=v.em*k;
+  const float* m=c.shadow->m;
+  float x=v.x+c.off.x,y=v.y+c.off.y,z=v.z+c.off.z;
+  a[A_LX]=(m[0]*x+m[1]*y+m[2]*z+m[3])*q;
+  a[A_LY]=(m[4]*x+m[5]*y+m[6]*z+m[7])*q;
+  a[A_LZ]=(m[8]*x+m[9]*y+m[10]*z+m[11])*q;
+}
+
 void rasterTri(DrawCtx& c,const SV& v0,const SV& v1,const SV& v2) {
   Frame& f=*c.f;
-  const int W=f.w,H=f.h;
-  // Plane equations for q and every attribute.
+  const int W=f.w;
   float x0=v0.x,y0=v0.y,x1=v1.x,y1=v1.y,x2=v2.x,y2=v2.y;
   float area=(x1-x0)*(y2-y0)-(x2-x0)*(y1-y0);
   if(std::fabs(area)<1e-8f)return;
+  const SV* s[3]={&v0,&v1,&v2};
+  if(s[0]->y>s[1]->y)std::swap(s[0],s[1]);
+  if(s[1]->y>s[2]->y)std::swap(s[1],s[2]);
+  if(s[0]->y>s[1]->y)std::swap(s[0],s[1]);
+  int yStart=std::max(c.y0,(int)std::ceil(s[0]->y-.5f));
+  int yEnd=std::min(c.y1,(int)std::ceil(s[2]->y-.5f));
+  if(yStart>=yEnd)return;
   float ia=1/area;
   auto grad=[&](float a0,float a1,float a2,float& dx,float& dy){
     dx=((a1-a0)*(y2-y0)-(a2-a0)*(y1-y0))*ia;
     dy=((a2-a0)*(x1-x0)-(a1-a0)*(x2-x0))*ia;
   };
   float qdx,qdy;grad(v0.q,v1.q,v2.q,qdx,qdy);
-  float adx[NA],ady[NA];
-  for(int k=0;k<NA;k++)grad(v0.a[k],v1.a[k],v2.a[k],adx[k],ady[k]);
-  // Sort by y for the scanline walk.
-  const SV* s[3]={&v0,&v1,&v2};
-  if(s[0]->y>s[1]->y)std::swap(s[0],s[1]);
-  if(s[1]->y>s[2]->y)std::swap(s[1],s[2]);
-  if(s[0]->y>s[1]->y)std::swap(s[0],s[1]);
-  int yStart=std::max(0,(int)std::ceil(s[0]->y-.5f));
-  int yEnd=std::min(H,(int)std::ceil(s[2]->y-.5f));
-  if(yStart>=yEnd)return;
+  // Attributes only once a pixel survives the depth test: most triangles
+  // behind the platform walls never get that far.
+  float adx[NA],ady[NA],a0[NA];
+  bool setup=false;
   const Texture* tex=c.tex;
   const Texture* etex=c.etex;
   float tw=tex?(float)tex->w:0,th=tex?(float)tex->h:0;
   bool hasEm=c.emissive.x>0||c.emissive.y>0||c.emissive.z>0;
   float fd2=c.fogDensity*c.fogDensity;
+  float* depth=f.depth.data();
+  long long tested=0,shaded=0;
   for(int y=yStart;y<yEnd;y++){
     float py=y+.5f;
-    // x where the long edge (0-2) and the short edge cross this row.
     auto xAt=[&](const SV* a,const SV* b){
       float t=(py-a->y)/(b->y-a->y);
       return a->x+(b->x-a->x)*t;
@@ -125,67 +152,71 @@ void rasterTri(DrawCtx& c,const SV& v0,const SV& v1,const SV& v2) {
     if(xa>xb)std::swap(xa,xb);
     int xs=std::max(0,(int)std::ceil(xa-.5f)),xe=std::min(W,(int)std::ceil(xb-.5f));
     if(xs>=xe)continue;
-    float px=xs+.5f;
-    float ddx=px-x0,ddy=py-y0;
-    float q=v0.q+qdx*ddx+qdy*ddy;
-    float a[NA];
-    for(int k=0;k<NA;k++)a[k]=v0.a[k]+adx[k]*ddx+ady[k]*ddy;
+    float qRow=v0.q+qdy*(py-y0)-qdx*x0;
     size_t row=(size_t)y*W;
+    uint8_t* dirtyRow=c.tileDirty+(size_t)(y/TILE)*c.tilesW;
+    tested+=xe-xs;
     for(int x=xs;x<xe;x++){
       size_t i=row+x;
-      if(q>f.depth[i]&&q>0){
-        float w=1/q;
-        float r=1,g=1,b=1,al=1;
-        float er=1,eg=1,eb=1;
-        if(tex){
-          float u=a[A_U]*w,v=a[A_V]*w;
-          // Screen derivatives of u,v from the plane gradients.
-          float w2=w*w;
-          float dudx=(adx[A_U]*q-a[A_U]*qdx)*w2*tw,dvdx=(adx[A_V]*q-a[A_V]*qdx)*w2*th;
-          float dudy=(ady[A_U]*q-a[A_U]*qdy)*w2*tw,dvdy=(ady[A_V]*q-a[A_V]*qdy)*w2*th;
-          float rho=std::max(dudx*dudx+dvdx*dvdx,dudy*dudy+dvdy*dvdy);
-          float lod=rho>1?.5f*fastLog2(rho):0;
-          Sample t=sampleTex(*tex,u,v,lod);
-          r=t.r;g=t.g;b=t.b;al=t.a;
-          if(etex==tex){er=r;eg=g;eb=b;}
-          else if(etex){Sample e=sampleTex(*etex,u,v,lod);er=e.r;eg=e.g;eb=e.b;}
-        }
-        if(c.cutout&&al<c.alphaTest)goto next;
-        {
-          float cr,cg,cb;
-          if(c.basic){cr=r*a[A_AR]*w;cg=g*a[A_AG]*w;cb=b*a[A_AB]*w;}
-          else{
-            float sh=c.useShadow?shadowAt(*c.shadow,a[A_LX]*w,a[A_LY]*w,a[A_LZ]*w):1;
-            cr=r*(a[A_AR]+a[A_DR]*sh)*w;
-            cg=g*(a[A_AG]+a[A_DG]*sh)*w;
-            cb=b*(a[A_AB]+a[A_DB]*sh)*w;
-            if(hasEm){
-              float em=a[A_EM]*w;
-              cr+=c.emissive.x*er*em;cg+=c.emissive.y*eg*em;cb+=c.emissive.z*eb*em;
-            }
-          }
-          float fogF=1-std::exp(-fd2*w*w);
-          cr+=(c.fog.x-cr)*fogF;cg+=(c.fog.y-cg)*fogF;cb+=(c.fog.z-cb)*fogF;
-          float* o=&f.color[i*3];
-          if(c.blend){
-            float op=c.opacity*al;
-            if(c.additive){o[0]+=cr*op;o[1]+=cg*op;o[2]+=cb*op;}
-            else{o[0]+=(cr-o[0])*op;o[1]+=(cg-o[1])*op;o[2]+=(cb-o[2])*op;}
-            if(c.depthWrite&&op>.5f)f.depth[i]=q;
-          }else{
-            o[0]=cr;o[1]=cg;o[2]=cb;
-            f.depth[i]=q;
-          }
+      float px=x+.5f;
+      float q=qRow+qdx*px;
+      if(!(q>depth[i]&&q>0))continue;
+      shaded++;
+      if(g_flat){depth[i]=q;dirtyRow[x/TILE]=1;continue;}
+      if(!setup){
+        float A[3][NA];
+        vertexAttrs(c,*v0.v,v0.q,A[0]);vertexAttrs(c,*v1.v,v1.q,A[1]);vertexAttrs(c,*v2.v,v2.q,A[2]);
+        for(int k=0;k<NA;k++){grad(A[0][k],A[1][k],A[2][k],adx[k],ady[k]);a0[k]=A[0][k]-adx[k]*x0-ady[k]*y0;}
+        setup=true;
+        c.counters[2]++;
+      }
+      float a[NA];
+      for(int k=0;k<NA;k++)a[k]=a0[k]+adx[k]*px+ady[k]*py;
+      float w=1/q;
+      float r=1,g=1,b=1,al=1;
+      float er=1,eg=1,eb=1;
+      if(tex){
+        float u=a[A_U]*w,v=a[A_V]*w;
+        // Screen derivatives of u,v from the plane gradients.
+        float w2=w*w;
+        float dudx=(adx[A_U]*q-a[A_U]*qdx)*w2*tw,dvdx=(adx[A_V]*q-a[A_V]*qdx)*w2*th;
+        float dudy=(ady[A_U]*q-a[A_U]*qdy)*w2*tw,dvdy=(ady[A_V]*q-a[A_V]*qdy)*w2*th;
+        float rho=std::max(dudx*dudx+dvdx*dvdx,dudy*dudy+dvdy*dvdy);
+        float lod=rho>1?.5f*fastLog2(rho):0;
+        Sample t=sampleTex(*tex,u,v,lod);
+        r=t.r;g=t.g;b=t.b;al=t.a;
+        if(etex==tex){er=r;eg=g;eb=b;}
+        else if(etex){Sample e=sampleTex(*etex,u,v,lod);er=e.r;eg=e.g;eb=e.b;}
+      }
+      if(c.cutout&&al<c.alphaTest)continue;
+      float cr,cg,cb;
+      if(c.basic){cr=r*a[A_AR]*w;cg=g*a[A_AG]*w;cb=b*a[A_AB]*w;}
+      else{
+        float sh=c.useShadow?shadowAt(*c.shadow,a[A_LX]*w,a[A_LY]*w,a[A_LZ]*w):1;
+        cr=r*(a[A_AR]+a[A_DR]*sh)*w;
+        cg=g*(a[A_AG]+a[A_DG]*sh)*w;
+        cb=b*(a[A_AB]+a[A_DB]*sh)*w;
+        if(hasEm){
+          float em=a[A_EM]*w;
+          cr+=c.emissive.x*er*em;cg+=c.emissive.y*eg*em;cb+=c.emissive.z*eb*em;
         }
       }
-      next:
-      q+=qdx;
-      for(int k=0;k<NA;k++)a[k]+=adx[k];
+      float fogF=1-std::exp(-fd2*w*w);
+      cr+=(c.fog.x-cr)*fogF;cg+=(c.fog.y-cg)*fogF;cb+=(c.fog.z-cb)*fogF;
+      float* o=&f.color[i*3];
+      if(c.blend){
+        float op=c.opacity*al;
+        if(c.additive){o[0]+=cr*op;o[1]+=cg*op;o[2]+=cb*op;}
+        else{o[0]+=(cr-o[0])*op;o[1]+=(cg-o[1])*op;o[2]+=(cb-o[2])*op;}
+        if(c.depthWrite&&op>.5f){depth[i]=q;dirtyRow[x/TILE]=1;}
+      }else{
+        o[0]=cr;o[1]=cg;o[2]=cb;
+        depth[i]=q;dirtyRow[x/TILE]=1;
+      }
     }
   }
+  c.counters[0]+=tested;c.counters[1]+=shaded;
 }
-
-struct ClipV { float cx,cy,cw; float a[NA]; };  // camera-space x,y (pre-projection) and depth w
 
 } // namespace
 
@@ -233,184 +264,277 @@ void buildShadow(Scene& s,int ei) {
       float zdx,zdy,udx=0,udy=0,vdx=0,vdy=0;
       grad(p[0][2],p[1][2],p[2][2],zdx,zdy);
       if(tex){grad(cl.v[id[0]].u,cl.v[id[1]].u,cl.v[id[2]].u,udx,udy);grad(cl.v[id[0]].v,cl.v[id[1]].v,cl.v[id[2]].v,vdx,vdy);}
-      float minx=std::min({p[0][0],p[1][0],p[2][0]}),maxx=std::max({p[0][0],p[1][0],p[2][0]});
-      float miny=std::min({p[0][1],p[1][1],p[2][1]}),maxy=std::max({p[0][1],p[1][1],p[2][1]});
-      int x0=std::max(0,(int)std::ceil(minx-.5f)),x1=std::min(sh.w,(int)std::ceil(maxx-.5f));
-      int y0=std::max(0,(int)std::ceil(miny-.5f)),y1=std::min(sh.h,(int)std::ceil(maxy-.5f));
-      // Thin slivers still cast: widen sub-texel triangles to the nearest texel.
-      if(x0>=x1&&x0<sh.w&&maxx>0){x1=x0+1;} if(y0>=y1&&y0<sh.h&&maxy>0){y1=y0+1;}
+      // Scanline spans: the low sun stretches floors into long thin slivers,
+      // whose bounding boxes would be almost entirely empty.
+      const float* sp[3]={p[0],p[1],p[2]};
+      if(sp[0][1]>sp[1][1])std::swap(sp[0],sp[1]);
+      if(sp[1][1]>sp[2][1])std::swap(sp[1],sp[2]);
+      if(sp[0][1]>sp[1][1])std::swap(sp[0],sp[1]);
+      int y0=std::max(0,(int)std::ceil(sp[0][1]-.5f)),y1=std::min(sh.h,(int)std::ceil(sp[2][1]-.5f));
       for(int y=y0;y<y1;y++){
         float py=y+.5f;
+        auto xAt=[&](const float* a,const float* b){return a[0]+(b[0]-a[0])*((py-a[1])/(b[1]-a[1]));};
+        float xa=xAt(sp[0],sp[2]);
+        float xb=py<sp[1][1]?xAt(sp[0],sp[1]):xAt(sp[1],sp[2]);
+        if(xa>xb)std::swap(xa,xb);
+        int x0=std::max(0,(int)std::ceil(xa-.5f)),x1=std::min(sh.w,(int)std::ceil(xb-.5f));
+        // Thin slivers still cast: widen sub-texel spans to one texel.
+        if(x0>=x1){x0=std::max(0,std::min(sh.w-1,(int)std::floor(xa)));x1=x0+1;}
+        float dy=py-p[0][1];
+        float* row=&sh.depth[(size_t)y*sh.w];
         for(int x=x0;x<x1;x++){
-          float px=x+.5f;
-          float e0=(p[1][0]-p[0][0])*(py-p[0][1])-(p[1][1]-p[0][1])*(px-p[0][0]);
-          float e1=(p[2][0]-p[1][0])*(py-p[1][1])-(p[2][1]-p[1][1])*(px-p[1][0]);
-          float e2=(p[0][0]-p[2][0])*(py-p[2][1])-(p[0][1]-p[2][1])*(px-p[2][0]);
-          bool in=area>0?(e0>=0&&e1>=0&&e2>=0):(e0<=0&&e1<=0&&e2<=0);
-          if(!in)continue;
-          float dx=px-p[0][0],dy=py-p[0][1];
+          float dx=x+.5f-p[0][0];
           float z=p[0][2]+zdx*dx+zdy*dy;
-          float& d=sh.depth[(size_t)y*sh.w+x];
-          if(z>=d)continue;
+          if(z>=row[x])continue;
           if(tex){
             float u=cl.v[id[0]].u+udx*dx+udy*dy,v=cl.v[id[0]].v+vdx*dx+vdy*dy;
             if(sampleTex(*tex,u,v,2).a<m.alphaTest)continue;
           }
-          d=z;
+          row[x]=z;
         }
       }
     }
   }
 }
 
-DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,bool train) {
-  auto t0=std::chrono::steady_clock::now();
-  DrawStats st;
-  const Era& e=s.eras[ei];
-  const int W=f.w,H=f.h;
-  std::fill(f.depth.begin(),f.depth.end(),0.f);
-  // Camera basis, rotation order YXZ like three.js.
-  float cy=std::cos(cam.yaw),sy=std::sin(cam.yaw),cp=std::cos(cam.pitch),sp=std::sin(cam.pitch);
-  float cr=std::cos(cam.roll),sr=std::sin(cam.roll);
-  // R = Ry * Rx * Rz ; columns are the camera axes in world space.
-  Vec3 X0{cr,sr,0},Y0{-sr,cr,0};          // Rz
-  auto rx=[&](Vec3 v){return Vec3(v.x,v.y*cp-v.z*sp,v.y*sp+v.z*cp);};
-  auto ry=[&](Vec3 v){return Vec3(v.x*cy+v.z*sy,v.y,-v.x*sy+v.z*cy);};
-  Vec3 right=ry(rx(X0)),up=ry(rx(Y0)),back=ry(rx({0,0,1}));
-  float aspect=(float)W/H;
-  float fy=1/std::tan(cam.fovY*3.14159265f/360);
-  float fx=fy/aspect;
-  // Sky for every pixel first (cheap enough at this resolution, and blended glass needs it).
-  {
-    for(int y=0;y<H;y++){
-      float ny=1-2*(y+.5f)/H;
-      for(int x=0;x<W;x++){
-        float nx=2*(x+.5f)/W-1;
-        Vec3 ray=normalize(right*(nx/fx)+up*(ny/fy)-back);
-        Vec3 c=e.sky.at(ray,e.sun,e.future);
-        float* o=&f.color[((size_t)y*W+x)*3];
-        o[0]=c.x;o[1]=c.y;o[2]=c.z;
-      }
-    }
-  }
-  // Frustum planes (inward normals through the eye) and near plane.
-  Vec3 fwd=back*-1;
-  Vec3 planes[4]={
-    normalize(fwd*(1/fx)+right),normalize(fwd*(1/fx)-right),
-    normalize(fwd*(1/fy)+up),normalize(fwd*(1/fy)-up)};
-  auto visible=[&](Vec3 mn,Vec3 mx)->bool{
-    for(const Vec3& n:planes){
-      Vec3 pv{n.x>0?mx.x:mn.x,n.y>0?mx.y:mn.y,n.z>0?mx.z:mn.z};
-      if(dot(pv-cam.pos,n)<0)return false;
-    }
-    Vec3 pv{fwd.x>0?mx.x:mn.x,fwd.y>0?mx.y:mn.y,fwd.z>0?mx.z:mn.z};
-    if(dot(pv-cam.pos,fwd)<cam.nearZ)return false;
-    Vec3 nv{fwd.x>0?mn.x:mx.x,fwd.y>0?mn.y:mx.y,fwd.z>0?mn.z:mx.z};
-    if(dot(nv-cam.pos,fwd)>cam.farZ)return false;
-    return true;
-  };
-  struct Item{int c;float d;Vec3 off;};
-  std::vector<Item> opaque,blended;
-  auto collect=[&](const std::vector<int>& list,Vec3 off){
-    for(int ci:list){
-      const Cluster& cl=s.clusters[ci];
-      Vec3 mn=cl.bmin+off,mx=cl.bmax+off;
-      if(!visible(mn,mx))continue;
-      Vec3 c=(mn+mx)*.5f-cam.pos;
-      float d=dot(c,c);
-      if(s.materials[cl.material].blend())blended.push_back({ci,d,off});
-      else opaque.push_back({ci,d,off});
-    }
-  };
-  collect(e.clusters,{0,0,0});
-  if(train&&s.trainEra>=0&&!e.future)collect(s.eras[s.trainEra].clusters,{-5.99f,0,trainZ});
-  std::sort(opaque.begin(),opaque.end(),[](const Item& a,const Item& b){return a.d<b.d;});
-  std::sort(blended.begin(),blended.end(),[](const Item& a,const Item& b){return a.d>b.d;});
+namespace {
 
-  std::vector<ClipV> cv;
-  const Shadow& sh=e.shadow;
+struct Item { int c; float d; Vec3 off; };
+
+struct View {
+  const Scene* s;
+  const Era* e;
+  Camera cam;
+  Vec3 right,up,back,fwd;
+  float fx,fy;
+  int W,H;
+  std::vector<Item> opaque,blended;
+};
+
+// Draw rows [y0,y1) of the frame: opaque front to back, sky, then glass back to front.
+void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* counters) {
+  const Scene& s=*V.s;
+  const Era& e=*V.e;
+  const int W=V.W,H=V.H;
+  const Camera& cam=V.cam;
+  for(int y=y0;y<y1;y++)std::fill(f.depth.begin()+(size_t)y*W,f.depth.begin()+(size_t)(y+1)*W,0.f);
+  // Coarse depth: the farthest (smallest q) value in each tile, recomputed when dirty.
+  int tilesW=(W+TILE-1)/TILE,tilesH=(H+TILE-1)/TILE;
+  std::vector<uint8_t> dirty((size_t)tilesW*tilesH,0);
+  std::vector<float> tileMin((size_t)tilesW*tilesH,0);
+  auto tileFar=[&](int tx,int ty)->float{
+    size_t t=(size_t)ty*tilesW+tx;
+    if(dirty[t]){
+      float m=1e30f;
+      int ya=std::max(y0,ty*TILE),yb=std::min(y1,ty*TILE+TILE),xa=tx*TILE,xb=std::min(W,xa+TILE);
+      for(int y=ya;y<yb&&m>0;y++)for(int x=xa;x<xb;x++)m=std::min(m,f.depth[(size_t)y*W+x]);
+      tileMin[t]=m;dirty[t]=0;
+    }
+    return tileMin[t];
+  };
+  const float nearZ=cam.nearZ;
+  // Camera-space position of a vertex: x,y pre-scaled by the focal lengths, w = depth.
+  struct CV { float x,y,w; };
+  std::vector<CV> cv;
+  std::vector<Vtx> extra;
+  extra.reserve(8);
+  auto toCam=[&](float x,float y,float z,CV& o){
+    float dx=x-cam.pos.x,dy=y-cam.pos.y,dz=z-cam.pos.z;
+    o.x=(dx*V.right.x+dy*V.right.y+dz*V.right.z)*V.fx;
+    o.y=(dx*V.up.x+dy*V.up.y+dz*V.up.z)*V.fy;
+    o.w=-(dx*V.back.x+dy*V.back.y+dz*V.back.z);
+  };
   auto drawItem=[&](const Item& it){
     const Cluster& cl=s.clusters[it.c];
     const Material& m=s.materials[cl.material];
+    // Screen rectangle and nearest depth of the bounds: skip clusters that are
+    // off this band or entirely behind what is already drawn.
+    {
+      float minx=1e30f,maxx=-1e30f,miny=1e30f,maxy=-1e30f,qmax=0;
+      bool crosses=false;
+      for(int k=0;k<8;k++){
+        CV p;
+        toCam(k&1?cl.bmax.x+it.off.x:cl.bmin.x+it.off.x,k&2?cl.bmax.y+it.off.y:cl.bmin.y+it.off.y,
+              k&4?cl.bmax.z+it.off.z:cl.bmin.z+it.off.z,p);
+        if(p.w<=nearZ){crosses=true;break;}
+        float q=1/p.w;
+        float sx=(p.x*q*.5f+.5f)*W,sy=(.5f-p.y*q*.5f)*H;
+        minx=std::min(minx,sx);maxx=std::max(maxx,sx);miny=std::min(miny,sy);maxy=std::max(maxy,sy);
+        qmax=std::max(qmax,q);
+      }
+      if(!crosses){
+        int xa=std::max(0,(int)minx),xb=std::min(W-1,(int)maxx);
+        int ya=std::max(y0,(int)miny),yb=std::min(y1-1,(int)maxy);
+        if(xa>xb||ya>yb)return;
+        if(!m.blend()){
+          bool hidden=true;
+          for(int ty=ya/TILE;ty<=yb/TILE&&hidden;ty++)
+            for(int tx=xa/TILE;tx<=xb/TILE;tx++)
+              if(qmax>=tileFar(tx,ty)){hidden=false;break;}
+          if(hidden){st.occluded++;return;}
+        }
+      }
+    }
     DrawCtx c;
-    c.f=&f;c.mat=&m;
+    c.f=&f;
     c.tex=m.map>=0?&s.textures[m.map]:nullptr;
     c.etex=m.emap>=0?&s.textures[m.emap]:nullptr;
-    if(c.etex&&!c.tex)c.tex=c.etex,c.etex=c.tex;
-    c.shadow=&sh;
+    if(c.etex&&!c.tex)c.tex=c.etex;
+    c.shadow=&e.shadow;
     c.emissive=m.emissive;
-    c.fog=e.fog;c.fogDensity=e.fogDensity;
+    c.fog=e.fog;c.fogDensity=e.fogDensity;c.off=it.off;
     c.blend=m.blend();c.additive=(m.flags&M_ADDITIVE)!=0;
     c.cutout=m.cutout()||(c.tex&&c.tex->hasAlpha&&!c.blend&&m.organic);
     c.alphaTest=m.alphaTest>0?m.alphaTest:.5f;
     c.depthWrite=!(m.flags&M_NODEPTHWRITE);
     c.basic=(m.flags&M_BASIC)!=0;
-    c.useShadow=!sh.depth.empty();
+    c.useShadow=!e.shadow.depth.empty();
     c.opacity=m.opacity;
-    bool cullBack=!(m.flags&(M_DOUBLE));
+    c.y0=y0;c.y1=y1;c.tileDirty=dirty.data();c.tilesW=tilesW;c.counters=counters;
+    bool cullBack=!(m.flags&M_DOUBLE);
     size_t nv=cl.v.size();
     cv.resize(nv);
-    for(size_t i=0;i<nv;i++){
-      const Vtx& v=cl.v[i];
-      Vec3 p{v.x+it.off.x,v.y+it.off.y,v.z+it.off.z};
-      Vec3 d=p-cam.pos;
-      ClipV& o=cv[i];
-      o.cx=dot(d,right)*fx;o.cy=dot(d,up)*fy;o.cw=-dot(d,back);
-      o.a[A_U]=v.u;o.a[A_V]=v.v;
-      const float k=1/2048.f;
-      o.a[A_AR]=v.amb[0]*k;o.a[A_AG]=v.amb[1]*k;o.a[A_AB]=v.amb[2]*k;
-      o.a[A_DR]=v.dir[0]*k;o.a[A_DG]=v.dir[1]*k;o.a[A_DB]=v.dir[2]*k;
-      o.a[A_EM]=v.em*k;
-      o.a[A_LX]=sh.m[0]*p.x+sh.m[1]*p.y+sh.m[2]*p.z+sh.m[3];
-      o.a[A_LY]=sh.m[4]*p.x+sh.m[5]*p.y+sh.m[6]*p.z+sh.m[7];
-      o.a[A_LZ]=sh.m[8]*p.x+sh.m[9]*p.y+sh.m[10]*p.z+sh.m[11];
-    }
-    const float nearZ=cam.nearZ;
-    auto toScreen=[&](const ClipV& v,SV& o){
-      float q=1/v.cw;
-      o.x=(v.cx*q*.5f+.5f)*W;
-      o.y=(.5f-v.cy*q*.5f)*H;
-      o.q=q;
-      for(int k=0;k<NA;k++)o.a[k]=v.a[k]*q;
-    };
-    auto lerpV=[&](const ClipV& a,const ClipV& b,float t){
-      ClipV r;
-      r.cx=a.cx+(b.cx-a.cx)*t;r.cy=a.cy+(b.cy-a.cy)*t;r.cw=a.cw+(b.cw-a.cw)*t;
-      for(int k=0;k<NA;k++)r.a[k]=a.a[k]+(b.a[k]-a.a[k])*t;
-      return r;
-    };
-    for(size_t t=0;t+2<cl.idx.size();t+=3){
-      const ClipV* tv[3]={&cv[cl.idx[t]],&cv[cl.idx[t+1]],&cv[cl.idx[t+2]]};
-      int inside=(tv[0]->cw>nearZ)+(tv[1]->cw>nearZ)+(tv[2]->cw>nearZ);
-      if(!inside)continue;
-      // Reject whole triangles outside one side of the view.
-      if(tv[0]->cx>tv[0]->cw&&tv[1]->cx>tv[1]->cw&&tv[2]->cx>tv[2]->cw)continue;
-      if(tv[0]->cx<-tv[0]->cw&&tv[1]->cx<-tv[1]->cw&&tv[2]->cx<-tv[2]->cw)continue;
-      if(tv[0]->cy>tv[0]->cw&&tv[1]->cy>tv[1]->cw&&tv[2]->cy>tv[2]->cw)continue;
-      if(tv[0]->cy<-tv[0]->cw&&tv[1]->cy<-tv[1]->cw&&tv[2]->cy<-tv[2]->cw)continue;
-      ClipV poly[4];int n=0;
-      if(inside==3){poly[0]=*tv[0];poly[1]=*tv[1];poly[2]=*tv[2];n=3;}
-      else{
-        for(int k=0;k<3;k++){
-          const ClipV& a=*tv[k];const ClipV& b=*tv[(k+1)%3];
-          bool ain=a.cw>nearZ,bin=b.cw>nearZ;
-          if(ain)poly[n++]=a;
-          if(ain!=bin)poly[n++]=lerpV(a,b,(nearZ-a.cw)/(b.cw-a.cw));
-        }
+    for(size_t i=0;i<nv;i++){const Vtx& v=cl.v[i];toCam(v.x+it.off.x,v.y+it.off.y,v.z+it.off.z,cv[i]);}
+    counters[3]+=nv;
+    size_t nIdx=cl.idx.size();
+    if(m.thin&&!c.blend){
+      // Far grass and pond weed: draw a leading share of the blades only.
+      Vec3 n{std::clamp(cam.pos.x,cl.bmin.x+it.off.x,cl.bmax.x+it.off.x),std::clamp(cam.pos.y,cl.bmin.y+it.off.y,cl.bmax.y+it.off.y),
+             std::clamp(cam.pos.z,cl.bmin.z+it.off.z,cl.bmax.z+it.off.z)};
+      Vec3 d=n-cam.pos;
+      float dist=std::sqrt(dot(d,d));
+      if(dist>g_lodNear){
+        float frac=std::max(.2f,(g_lodNear/dist)*(g_lodNear/dist));
+        nIdx=std::min(nIdx,(size_t)(nIdx/3*frac+1)*3);
       }
-      SV sv[4];
-      for(int k=0;k<n;k++)toScreen(poly[k],sv[k]);
+    }
+    auto toScreen=[&](const CV& p,const Vtx* v,SV& o){
+      float q=1/p.w;
+      o.x=(p.x*q*.5f+.5f)*W;o.y=(.5f-p.y*q*.5f)*H;o.q=q;o.v=v;
+    };
+    for(size_t t=0;t+2<nIdx;t+=3){
+      uint32_t i0=cl.idx[t],i1=cl.idx[t+1],i2=cl.idx[t+2];
+      const CV &p0=cv[i0],&p1=cv[i1],&p2=cv[i2];
+      int inside=(p0.w>nearZ)+(p1.w>nearZ)+(p2.w>nearZ);
+      if(!inside)continue;
+      if(p0.x>p0.w&&p1.x>p1.w&&p2.x>p2.w)continue;
+      if(p0.x<-p0.w&&p1.x<-p1.w&&p2.x<-p2.w)continue;
+      if(p0.y>p0.w&&p1.y>p1.w&&p2.y>p2.w)continue;
+      if(p0.y<-p0.w&&p1.y<-p1.w&&p2.y<-p2.w)continue;
+      SV sv[4];int n=0;
+      if(inside==3){
+        toScreen(p0,&cl.v[i0],sv[0]);toScreen(p1,&cl.v[i1],sv[1]);toScreen(p2,&cl.v[i2],sv[2]);n=3;
+      }else{
+        // Near-plane clip: new vertices interpolate the source vertices.
+        extra.clear();
+        const CV* P[3]={&p0,&p1,&p2};
+        const Vtx* S[3]={&cl.v[i0],&cl.v[i1],&cl.v[i2]};
+        CV pc[4];const Vtx* vc[4];
+        for(int k=0;k<3;k++){
+          int j=(k+1)%3;
+          bool ain=P[k]->w>nearZ,bin=P[j]->w>nearZ;
+          if(ain){pc[n]=*P[k];vc[n]=S[k];n++;}
+          if(ain!=bin){
+            float u=(nearZ-P[k]->w)/(P[j]->w-P[k]->w);
+            pc[n]={P[k]->x+(P[j]->x-P[k]->x)*u,P[k]->y+(P[j]->y-P[k]->y)*u,nearZ};
+            const Vtx &a=*S[k],&b=*S[j];
+            Vtx r;
+            r.x=a.x+(b.x-a.x)*u;r.y=a.y+(b.y-a.y)*u;r.z=a.z+(b.z-a.z)*u;
+            r.u=a.u+(b.u-a.u)*u;r.v=a.v+(b.v-a.v)*u;
+            for(int q=0;q<3;q++){r.amb[q]=(uint16_t)(a.amb[q]+(b.amb[q]-a.amb[q])*u+.5f);r.dir[q]=(uint16_t)(a.dir[q]+(b.dir[q]-a.dir[q])*u+.5f);}
+            r.em=(uint16_t)(a.em+(b.em-a.em)*u+.5f);r.pad=0;
+            extra.push_back(r);
+            vc[n]=&extra.back();n++;
+          }
+        }
+        for(int k=0;k<n;k++)toScreen(pc[k],vc[k],sv[k]);
+      }
       // Counter-clockwise in three.js = clockwise on our y-down screen.
       float area=(sv[1].x-sv[0].x)*(sv[2].y-sv[0].y)-(sv[2].x-sv[0].x)*(sv[1].y-sv[0].y);
       if(cullBack&&area>=0)continue;
       st.triangles++;
+      if(g_noraster)continue;
       rasterTri(c,sv[0],sv[1],sv[2]);
       if(n==4)rasterTri(c,sv[0],sv[2],sv[3]);
     }
     st.clusters++;
   };
-  for(auto& it:opaque)drawItem(it);
-  for(auto& it:blended)drawItem(it);
+  for(auto& it:V.opaque)drawItem(it);
+  // Sky behind everything that is still empty. The panorama is smooth, so
+  // evaluate rays on a 4-pixel lattice and interpolate between them.
+  {
+    const int G=4;
+    int gx0=0,gx1=W/G+1,gy0=y0/G,gy1=(y1-1)/G+1;
+    int gw=gx1-gx0+1;
+    std::vector<Vec3> grid((size_t)gw*(gy1-gy0+1));
+    for(int gy=gy0;gy<=gy1;gy++)for(int gx=gx0;gx<=gx1;gx++){
+      float nx=2*(gx*G+.5f)/W-1,ny=1-2*(gy*G+.5f)/H;
+      Vec3 ray=normalize(V.right*(nx/V.fx)+V.up*(ny/V.fy)-V.back);
+      grid[(size_t)(gy-gy0)*gw+gx]=e.sky.at(ray,e.sun,e.future);
+    }
+    for(int y=y0;y<y1;y++){
+      int gy=y/G-gy0;float ty=(y%G)/(float)G;
+      for(int x=0;x<W;x++){
+        size_t i=(size_t)y*W+x;
+        if(f.depth[i]>0)continue;
+        int gx=x/G;float tx=(x%G)/(float)G;
+        const Vec3& a=grid[(size_t)gy*gw+gx];const Vec3& b=grid[(size_t)gy*gw+gx+1];
+        const Vec3& c2=grid[(size_t)(gy+1)*gw+gx];const Vec3& d=grid[(size_t)(gy+1)*gw+gx+1];
+        Vec3 v=(a*(1-tx)+b*tx)*(1-ty)+(c2*(1-tx)+d*tx)*ty;
+        float* o=&f.color[i*3];
+        o[0]=v.x;o[1]=v.y;o[2]=v.z;
+      }
+    }
+  }
+  for(auto& it:V.blended)drawItem(it);
+}
+
+} // namespace
+
+DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,bool train) {
+  auto t0=std::chrono::steady_clock::now();
+  DrawStats st;
+  View V;
+  V.s=&s;V.e=&s.eras[ei];V.cam=cam;V.W=f.w;V.H=f.h;
+  // Camera basis, rotation order YXZ like three.js: R = Ry * Rx * Rz.
+  float cy=std::cos(cam.yaw),sy=std::sin(cam.yaw),cp=std::cos(cam.pitch),sp=std::sin(cam.pitch);
+  float cr=std::cos(cam.roll),sr=std::sin(cam.roll);
+  auto rx=[&](Vec3 v){return Vec3(v.x,v.y*cp-v.z*sp,v.y*sp+v.z*cp);};
+  auto ry=[&](Vec3 v){return Vec3(v.x*cy+v.z*sy,v.y,-v.x*sy+v.z*cy);};
+  V.right=ry(rx({cr,sr,0}));V.up=ry(rx({-sr,cr,0}));V.back=ry(rx({0,0,1}));V.fwd=V.back*-1;
+  V.fy=1/std::tan(cam.fovY*3.14159265f/360);
+  V.fx=V.fy/((float)f.w/f.h);
+  // Frustum planes (inward normals through the eye).
+  Vec3 planes[4]={
+    normalize(V.fwd*(1/V.fx)+V.right),normalize(V.fwd*(1/V.fx)-V.right),
+    normalize(V.fwd*(1/V.fy)+V.up),normalize(V.fwd*(1/V.fy)-V.up)};
+  auto visible=[&](Vec3 mn,Vec3 mx)->bool{
+    for(const Vec3& n:planes){
+      Vec3 pv{n.x>0?mx.x:mn.x,n.y>0?mx.y:mn.y,n.z>0?mx.z:mn.z};
+      if(dot(pv-cam.pos,n)<0)return false;
+    }
+    Vec3 nv{V.fwd.x>0?mn.x:mx.x,V.fwd.y>0?mn.y:mx.y,V.fwd.z>0?mn.z:mx.z};
+    return dot(nv-cam.pos,V.fwd)<=cam.farZ;
+  };
+  auto collect=[&](const std::vector<int>& list,Vec3 off){
+    for(int ci:list){
+      const Cluster& cl=s.clusters[ci];
+      Vec3 mn=cl.bmin+off,mx=cl.bmax+off;
+      if(!visible(mn,mx))continue;
+      Vec3 n{std::clamp(cam.pos.x,mn.x,mx.x),std::clamp(cam.pos.y,mn.y,mx.y),std::clamp(cam.pos.z,mn.z,mx.z)};
+      Vec3 c=n-cam.pos;
+      float d=dot(c,c);
+      if(s.materials[cl.material].blend()){Vec3 m=(mn+mx)*.5f-cam.pos;V.blended.push_back({ci,dot(m,m),off});}
+      else V.opaque.push_back({ci,d,off});
+    }
+  };
+  collect(V.e->clusters,{0,0,0});
+  if(train&&s.trainEra>=0&&!V.e->future)collect(s.eras[s.trainEra].clusters,{-5.99f,0,trainZ});
+  std::sort(V.opaque.begin(),V.opaque.end(),[](const Item& a,const Item& b){return a.d<b.d;});
+  std::sort(V.blended.begin(),V.blended.end(),[](const Item& a,const Item& b){return a.d>b.d;});
+  long long counters[4]={0,0,0,0};
+  drawBand(V,f,0,f.h,st,counters);
+  st.tested=counters[0];st.pixels=counters[1];st.setup=(int)counters[2];st.vertices=counters[3];
   st.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
   return st;
 }

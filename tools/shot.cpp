@@ -29,30 +29,32 @@ int main(int argc,char** argv) {
   };
   std::vector<uint8_t> data=readFile(argv[1]);
   tp::Scene scene;
-  std::vector<tp::RawMesh> raw;
-  if(!tp::parseScene(data.data(),data.size(),scene,raw)){fprintf(stderr,"%s\n",scene.error.c_str());return 1;}
+  struct Ctx{std::string docs;} ctx{docs};
+  auto onEras=[](tp::Scene& sc,void* u){
+    const std::string& d=((Ctx*)u)->docs;
+    for(auto& e:sc.eras){
+      bool fut=e.name=="future";
+      auto pr=readFile(d+(fut?"/afterlight.bin":"/daylight.bin"));
+      if(!tp::loadProbes(pr.data(),pr.size(),e.probes))fprintf(stderr,"probes?\n");
+      auto sk=readFile(d+(fut?"/sky_summer.bin":"/sky_sunrise.bin"));
+      if(!tp::loadSky(sk.data(),sk.size(),e.sky))fprintf(stderr,"sky?\n");
+    }
+  };
+  if(!tp::parseScene(data.data(),data.size(),scene,onEras,&ctx)){fprintf(stderr,"%s\n",scene.error.c_str());return 1;}
   data.clear();data.shrink_to_fit();
-  lap("parsed");
-  for(auto& e:scene.eras){
-    bool fut=e.name=="future";
-    auto pr=readFile(docs+(fut?"/afterlight.bin":"/daylight.bin"));
-    if(!tp::loadProbes(pr.data(),pr.size(),e.probes))fprintf(stderr,"probes?\n");
-    auto sk=readFile(docs+(fut?"/sky_summer.bin":"/sky_sunrise.bin"));
-    if(!tp::loadSky(sk.data(),sk.size(),e.sky))fprintf(stderr,"sky?\n");
-  }
-  tp::buildClusters(scene,raw);
-  lap("lit + clustered");
+  lap("parsed, lit, clustered");
   printf("%zu clusters, %zu triangles, %zu vertices (%.0f MiB)\n",scene.clusters.size(),scene.triangles,
     scene.vertices,scene.vertices*sizeof(tp::Vtx)/1048576.0);
+  tp::finishScene(scene);
+  lap("shadows");
   int ei=0;
   for(size_t i=0;i<scene.eras.size();i++)if(scene.eras[i].name==era)ei=(int)i;
-  tp::buildShadow(scene,ei);
-  lap("shadow");
   tp::Frame f;f.resize(W,H);
   tp::DrawStats st;
   for(int k=0;k<3;k++)st=tp::render(scene,ei,cam,f,-20,true);
   tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);
-  printf("render %.1f ms, %d clusters, %d triangles\n",st.ms,st.clusters,st.triangles);
+  printf("render %.1f ms: %d clusters (%d occluded), %lld vertices, %d triangles, %d set up, %lld px tested, %lld shaded\n",
+    st.ms,st.clusters,st.occluded,st.vertices,st.triangles,st.setup,st.tested,st.pixels);
   std::vector<uint8_t> px((size_t)W*H*3);
   for(size_t i=0;i<(size_t)W*H;i++){px[i*3]=f.rgba[i]&255;px[i*3+1]=(f.rgba[i]>>8)&255;px[i*3+2]=(f.rgba[i]>>16)&255;}
   stbi_write_png(argv[3],W,H,3,px.data(),W*3);

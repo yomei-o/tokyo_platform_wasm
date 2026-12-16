@@ -43,6 +43,7 @@ struct Material {
   uint32_t flags=0;
   std::string info,finish;
   bool organic=false;
+  bool thin=false;     // ground cover, river grass, pond weed: thinned with distance
   bool cutout() const { return alphaTest>0; }
   bool blend() const { return (flags&M_TRANSPARENT)!=0; }
 };
@@ -109,18 +110,20 @@ struct Scene {
   size_t triangles=0,vertices=0;
 };
 
-// Raw meshes as read from the TKPS buffer, before lighting.
-struct RawMesh {
-  int era,material;
-  std::vector<float> pos,nrm,uv,col,gain;
-  std::vector<uint32_t> idx;
-};
+// Building a scene: begin, then textures / materials / meshes in any order
+// (a mesh after its material), then finish. Probes and skies must be set on
+// the eras before the first mesh, because meshes are lit as they arrive.
+void beginScene(Scene& s,const std::vector<std::string>& eraNames);
+int addTexture(Scene& s,int w,int h,uint32_t flags,const std::string& name,const uint32_t* rgba);
+int addMaterial(Scene& s,const float f[10],const int maps[3],uint32_t flags,const std::string& info);
+void addMesh(Scene& s,int era,int material,size_t nv,size_t ni,const float* pos,const float* nrm,
+             const float* uv,const float* col,const float* gain,const uint32_t* idx);
+void finishScene(Scene& s);   // sorts draw lists and renders the shadow maps
 
-bool parseScene(const uint8_t* data,size_t size,Scene& s,std::vector<RawMesh>& raw);
 bool loadProbes(const uint8_t* data,size_t size,Probes& p);
 bool loadSky(const uint8_t* data,size_t size,Sky& sky);
-// Light the raw meshes of every era and cut them into culling clusters.
-void buildClusters(Scene& s,std::vector<RawMesh>& raw);
+// TKPS file (bake/export.ts FileSink). onEras runs after the era names are known.
+bool parseScene(const uint8_t* data,size_t size,Scene& s,void (*onEras)(Scene&,void*),void* user);
 void buildShadow(Scene& s,int era);
 
 struct Camera {
@@ -138,7 +141,7 @@ struct Frame {
   void resize(int W,int H);
 };
 
-struct DrawStats { int clusters=0,triangles=0; double ms=0; };
+struct DrawStats { int clusters=0,triangles=0,setup=0,occluded=0; double ms=0; long long pixels=0,tested=0,vertices=0; };
 
 // Render one era (and the train when trainZ is given) into f.color, then tone map into f.rgba.
 DrawStats render(const Scene& s,int era,const Camera& cam,Frame& f,float trainZ,bool train);

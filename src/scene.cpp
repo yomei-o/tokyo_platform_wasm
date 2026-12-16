@@ -3,10 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <chrono>
+#include <cstdio>
 #include <map>
 #include <unordered_map>
 
 namespace tp {
+
+static void setupEra(Era& e);
 
 Vec3 normalize(Vec3 v) {
   float l=std::sqrt(dot(v,v));
@@ -85,7 +89,7 @@ bool jsonTrue(const std::string& js,const char* key) {
 }
 }
 
-bool parseScene(const uint8_t* data,size_t size,Scene& s,std::vector<RawMesh>& raw) {
+bool parseScene(const uint8_t* data,size_t size,Scene& s,void (*onEras)(Scene&,void*),void* user) {
   Reader r{data,data+size};
   if(size<8||memcmp(data,"TKPS",4)){s.error="not a TKPS scene";return false;}
   r.p+=4;
@@ -93,44 +97,36 @@ bool parseScene(const uint8_t* data,size_t size,Scene& s,std::vector<RawMesh>& r
   if(ver!=1){s.error="TKPS version";return false;}
   std::vector<std::string> eraNames;
   for(uint32_t i=0;i<nEra;i++)eraNames.push_back(r.str());
-  s.eras.clear();
-  for(auto& n:eraNames){
-    Era e;e.name=n;e.future=(n=="future");
-    if(n=="train")s.trainEra=(int)s.eras.size();
-    s.eras.push_back(e);
-  }
+  beginScene(s,eraNames);
+  if(onEras)onEras(s,user);
   for(uint32_t i=0;i<nTex&&!r.bad;i++){
-    Texture t;
-    t.w=r.u32();t.h=r.u32();
-    uint32_t f=r.u32();
-    t.repeatS=f&1;t.repeatT=f&2;t.srgb=(f&4)!=0;t.flipY=(f&8)!=0;
-    t.name=r.str();
-    t.mips.emplace_back();
-    r.arr(t.mips[0],(size_t)t.w*t.h);
-    s.textures.push_back(std::move(t));
+    uint32_t w=r.u32(),h=r.u32(),f=r.u32();
+    std::string name=r.str();
+    std::vector<uint32_t> px;
+    r.arr(px,(size_t)w*h);
+    if(!r.bad)addTexture(s,w,h,f,name,px.data());
   }
   for(uint32_t i=0;i<nMat&&!r.bad;i++){
-    Material m;
-    m.color={r.f32(),r.f32(),r.f32()};
-    m.emissive={r.f32(),r.f32(),r.f32()};
-    m.map=r.i32();m.emap=r.i32();m.amap=r.i32();
-    m.rough=r.f32();m.metal=r.f32();m.opacity=r.f32();m.alphaTest=r.f32();
-    m.flags=r.u32();
-    m.info=r.str();
-    m.finish=jsonString(m.info,"finish");
-    m.organic=jsonTrue(m.info,"organic");
-    s.materials.push_back(m);
+    float f[10];int maps[3];
+    for(int k=0;k<6;k++)f[k]=r.f32();
+    for(int k=0;k<3;k++)maps[k]=r.i32();
+    for(int k=6;k<10;k++)f[k]=r.f32();
+    uint32_t flags=r.u32();
+    std::string info=r.str();
+    addMaterial(s,f,maps,flags,info);
   }
   for(uint32_t i=0;i<nMesh&&!r.bad;i++){
-    RawMesh m;
-    m.era=r.u32();m.material=r.u32();
-    uint32_t nv=r.u32(),ni=r.u32(),flags=r.u32();
-    r.arr(m.pos,nv*3);r.arr(m.nrm,nv*3);
-    if(flags&1)r.arr(m.uv,nv*2);
-    if(flags&2)r.arr(m.col,nv*3);
-    if(flags&4)r.arr(m.gain,nv);
-    r.arr(m.idx,ni);
-    raw.push_back(std::move(m));
+    uint32_t era=r.u32(),mat=r.u32(),nv=r.u32(),ni=r.u32(),flags=r.u32();
+    std::vector<float> pos,nrm,uv,col,gain;
+    std::vector<uint32_t> idx;
+    r.arr(pos,(size_t)nv*3);r.arr(nrm,(size_t)nv*3);
+    if(flags&1)r.arr(uv,(size_t)nv*2);
+    if(flags&2)r.arr(col,(size_t)nv*3);
+    if(flags&4)r.arr(gain,nv);
+    r.arr(idx,ni);
+    if(r.bad)break;
+    addMesh(s,era,mat,nv,ni,pos.data(),nrm.data(),uv.empty()?nullptr:uv.data(),col.empty()?nullptr:col.data(),
+            gain.empty()?nullptr:gain.data(),idx.data());
   }
   uint32_t nObs=r.u32();
   for(uint32_t i=0;i<nObs&&!r.bad;i++){
@@ -138,8 +134,43 @@ bool parseScene(const uint8_t* data,size_t size,Scene& s,std::vector<RawMesh>& r
     s.obstacles.push_back(o);
   }
   if(r.bad){s.error="truncated scene";return false;}
-  for(auto& t:s.textures)t.buildMips();
   return true;
+}
+
+void beginScene(Scene& s,const std::vector<std::string>& eraNames) {
+  s=Scene();
+  for(auto& n:eraNames){
+    Era e;e.name=n;e.future=(n=="future");
+    if(n=="train")s.trainEra=(int)s.eras.size();
+    setupEra(e);
+    s.eras.push_back(e);
+  }
+}
+
+int addTexture(Scene& s,int w,int h,uint32_t f,const std::string& name,const uint32_t* rgba) {
+  Texture t;
+  t.w=w;t.h=h;
+  t.repeatS=f&1;t.repeatT=f&2;t.srgb=(f&4)!=0;t.flipY=(f&8)!=0;
+  t.name=name;
+  t.mips.emplace_back(rgba,rgba+(size_t)w*h);
+  t.buildMips();
+  s.textures.push_back(std::move(t));
+  return (int)s.textures.size()-1;
+}
+
+int addMaterial(Scene& s,const float f[10],const int maps[3],uint32_t flags,const std::string& info) {
+  Material m;
+  m.color={f[0],f[1],f[2]};
+  m.emissive={f[3],f[4],f[5]};
+  m.map=maps[0];m.emap=maps[1];m.amap=maps[2];
+  m.rough=f[6];m.metal=f[7];m.opacity=f[8];m.alphaTest=f[9];
+  m.flags=flags;
+  m.info=info;
+  m.finish=jsonString(info,"finish");
+  m.organic=jsonTrue(info,"organic");
+  m.thin=m.organic&&(m.finish=="groundcover"||m.finish=="riverGrass"||m.finish=="pond");
+  s.materials.push_back(m);
+  return (int)s.materials.size()-1;
 }
 
 // ---- probe field (upstream/src/daylight.ts, materials.ts stationLightPairTSL)
@@ -251,102 +282,106 @@ static void setupEra(Era& e) {
   }
 }
 
-void buildClusters(Scene& s,std::vector<RawMesh>& raw) {
-  for(auto& e:s.eras)setupEra(e);
-  // Grid of 6 m along the platform and across it; tall city blocks share columns.
+void addMesh(Scene& s,int era,int material,size_t nv,size_t ni,const float* pos,const float* nrm,
+             const float* uv,const float* col,const float* gain,const uint32_t* idx) {
+  if(era<0||era>=(int)s.eras.size()||material<0||material>=(int)s.materials.size())return;
+  // Grid of 6 m along the platform and across it; the train is cut per car.
   const float CELL=6;
-  for(auto& m:raw){
-    int lightEra=(m.era==s.trainEra)?0:m.era;
-    const Era& e=s.eras[lightEra];
-    const Material& mat=s.materials[m.material];
-    size_t nv=m.pos.size()/3;
-    // Light each vertex.
-    std::vector<Vtx> lit(nv);
-    bool dbl=(mat.flags&M_DOUBLE)!=0;
-    bool basic=(mat.flags&M_BASIC)!=0;
-    for(size_t i=0;i<nv;i++){
-      Vtx& v=lit[i];
-      Vec3 p{m.pos[i*3],m.pos[i*3+1],m.pos[i*3+2]};
-      Vec3 n=normalize({m.nrm[i*3],m.nrm[i*3+1],m.nrm[i*3+2]});
-      if(mat.flags&M_BACK)n=n*-1;
-      v.x=p.x;v.y=p.y;v.z=p.z;
-      v.u=m.uv.empty()?0:m.uv[i*2];
-      v.v=m.uv.empty()?0:m.uv[i*2+1];
-      Vec3 albedo=mat.color;
-      if(!m.col.empty())albedo=albedo*Vec3(m.col[i*3],m.col[i*3+1],m.col[i*3+2]);
-      Vec3 amb,dir;
-      if(basic){amb=albedo;}
-      else{
-        Vec3 diffuse=albedo*(1-mat.metal);
-        Vec3 f0=mixv({.04f,.04f,.04f},albedo,mat.metal);
-        Vec3 rad=e.probes.sample(p,n,e.future);
-        if(dbl){
-          // Leaves and cloth: light from both faces, thin-sheet transmission.
-          Vec3 back=e.probes.sample(p,n*-1,e.future);
-          rad=(rad+back)*.5f;
-        }
-        float gloss=1-mat.rough*.75f;
-        amb=diffuse*rad+f0*rad*gloss;
-        float ndl=dot(n,e.sun);
-        if(dbl)ndl=std::fabs(ndl)*(ndl>0?1:.55f);
-        ndl=std::max(0.f,ndl);
-        dir=e.sunPower*diffuse*(ndl/3.14159265f);
+  bool isTrain=era==s.trainEra;
+  Era& e=s.eras[isTrain?0:era];
+  const Material& mat=s.materials[material];
+  std::vector<Vtx> lit(nv);
+  bool dbl=(mat.flags&M_DOUBLE)!=0;
+  bool basic=(mat.flags&M_BASIC)!=0;
+  for(size_t i=0;i<nv;i++){
+    Vtx& v=lit[i];
+    Vec3 p{pos[i*3],pos[i*3+1],pos[i*3+2]};
+    Vec3 n=normalize({nrm[i*3],nrm[i*3+1],nrm[i*3+2]});
+    if(mat.flags&M_BACK)n=n*-1;
+    v.x=p.x;v.y=p.y;v.z=p.z;
+    v.u=uv?uv[i*2]:0;
+    v.v=uv?uv[i*2+1]:0;
+    // The train moves; light it once where it stands at the platform.
+    if(isTrain)p={p.x-5.99f,p.y,-20};
+    Vec3 albedo=mat.color;
+    if(col)albedo=albedo*Vec3(col[i*3],col[i*3+1],col[i*3+2]);
+    Vec3 amb,dir;
+    if(basic){amb=albedo;}
+    else{
+      Vec3 diffuse=albedo*(1-mat.metal);
+      Vec3 f0=mixv({.04f,.04f,.04f},albedo,mat.metal);
+      Vec3 rad=e.probes.sample(p,n,e.future);
+      if(dbl){
+        // Leaves and cloth: light from both faces, thin-sheet transmission.
+        Vec3 back=e.probes.sample(p,n*-1,e.future);
+        rad=(rad+back)*.5f;
       }
-      v.amb[0]=fix(amb.x);v.amb[1]=fix(amb.y);v.amb[2]=fix(amb.z);
-      v.dir[0]=fix(dir.x);v.dir[1]=fix(dir.y);v.dir[2]=fix(dir.z);
-      v.em=fix(m.gain.empty()?1:m.gain[i]);
-      v.pad=0;
+      float gloss=1-mat.rough*.75f;
+      amb=diffuse*rad+f0*rad*gloss;
+      float ndl=dot(n,e.sun);
+      if(dbl)ndl=std::fabs(ndl)*(ndl>0?1:.55f);
+      ndl=std::max(0.f,ndl);
+      dir=e.sunPower*diffuse*(ndl/3.14159265f);
     }
-    // Cut into clusters by triangle centroid. The train stays one block per car span.
-    std::map<std::pair<int,int>,int> cells;
-    std::vector<std::unordered_map<uint32_t,uint32_t>> remap;
-    size_t first=s.clusters.size();
-    for(size_t t=0;t+2<m.idx.size();t+=3){
-      uint32_t a=m.idx[t],b=m.idx[t+1],c=m.idx[t+2];
-      if(a>=nv||b>=nv||c>=nv)continue;
-      float cx=(lit[a].x+lit[b].x+lit[c].x)/3,cz=(lit[a].z+lit[b].z+lit[c].z)/3;
-      std::pair<int,int> key{(int)std::floor(cx/CELL),(int)std::floor(cz/(m.era==s.trainEra?20.f:CELL))};
-      auto it=cells.find(key);
-      int ci;
-      if(it==cells.end()){
-        ci=(int)s.clusters.size();
-        cells[key]=ci;
-        Cluster cl;cl.material=m.material;cl.era=m.era;
-        cl.bmin={1e9f,1e9f,1e9f};cl.bmax={-1e9f,-1e9f,-1e9f};
-        s.clusters.push_back(std::move(cl));
-        remap.emplace_back();
-      }else ci=it->second;
-      Cluster& cl=s.clusters[ci];
-      auto& rm=remap[ci-first];
-      for(uint32_t vi:{a,b,c}){
-        auto f=rm.find(vi);
-        uint32_t ni;
-        if(f==rm.end()){
-          ni=(uint32_t)cl.v.size();
-          rm[vi]=ni;
-          cl.v.push_back(lit[vi]);
-          const Vtx& q=lit[vi];
-          cl.bmin={std::min(cl.bmin.x,q.x),std::min(cl.bmin.y,q.y),std::min(cl.bmin.z,q.z)};
-          cl.bmax={std::max(cl.bmax.x,q.x),std::max(cl.bmax.y,q.y),std::max(cl.bmax.z,q.z)};
-        }else ni=f->second;
-        cl.idx.push_back(ni);
-      }
-    }
-    for(size_t c=first;c<s.clusters.size();c++){
-      s.eras[s.clusters[c].era].clusters.push_back((int)c);
-      s.triangles+=s.clusters[c].idx.size()/3;
-      s.vertices+=s.clusters[c].v.size();
-    }
-    // Free the raw arrays as we go: the scene is several hundred MB in total.
-    std::vector<float>().swap(m.pos);std::vector<float>().swap(m.nrm);
-    std::vector<float>().swap(m.uv);std::vector<float>().swap(m.col);
-    std::vector<float>().swap(m.gain);std::vector<uint32_t>().swap(m.idx);
+    v.amb[0]=fix(amb.x);v.amb[1]=fix(amb.y);v.amb[2]=fix(amb.z);
+    v.dir[0]=fix(dir.x);v.dir[1]=fix(dir.y);v.dir[2]=fix(dir.z);
+    v.em=fix(gain?gain[i]:1);
+    v.pad=0;
   }
-  // Opaque first (front-to-back is decided per frame), blended last.
+  // Cut into clusters by triangle centroid.
+  std::map<std::pair<int,int>,int> cells;
+  std::vector<std::unordered_map<uint32_t,uint32_t>> remap;
+  size_t first=s.clusters.size();
+  for(size_t t=0;t+2<ni;t+=3){
+    uint32_t a=idx[t],b=idx[t+1],c=idx[t+2];
+    if(a>=nv||b>=nv||c>=nv)continue;
+    float cx=(lit[a].x+lit[b].x+lit[c].x)/3,cz=(lit[a].z+lit[b].z+lit[c].z)/3;
+    std::pair<int,int> key{(int)std::floor(cx/CELL),(int)std::floor(cz/(isTrain?20.f:CELL))};
+    auto it=cells.find(key);
+    int ci;
+    if(it==cells.end()){
+      ci=(int)s.clusters.size();
+      cells[key]=ci;
+      Cluster cl;cl.material=material;cl.era=era;
+      cl.bmin={1e9f,1e9f,1e9f};cl.bmax={-1e9f,-1e9f,-1e9f};
+      s.clusters.push_back(std::move(cl));
+      remap.emplace_back();
+    }else ci=it->second;
+    Cluster& cl=s.clusters[ci];
+    auto& rm=remap[ci-first];
+    for(uint32_t vi:{a,b,c}){
+      auto f=rm.find(vi);
+      uint32_t nIdx;
+      if(f==rm.end()){
+        nIdx=(uint32_t)cl.v.size();
+        rm[vi]=nIdx;
+        cl.v.push_back(lit[vi]);
+        const Vtx& q=lit[vi];
+        cl.bmin={std::min(cl.bmin.x,q.x),std::min(cl.bmin.y,q.y),std::min(cl.bmin.z,q.z)};
+        cl.bmax={std::max(cl.bmax.x,q.x),std::max(cl.bmax.y,q.y),std::max(cl.bmax.z,q.z)};
+      }else nIdx=f->second;
+      cl.idx.push_back(nIdx);
+    }
+  }
+  for(size_t c=first;c<s.clusters.size();c++){
+    s.clusters[c].v.shrink_to_fit();
+    s.clusters[c].idx.shrink_to_fit();
+    s.eras[s.clusters[c].era].clusters.push_back((int)c);
+    s.triangles+=s.clusters[c].idx.size()/3;
+    s.vertices+=s.clusters[c].v.size();
+  }
+}
+
+void finishScene(Scene& s) {
   for(auto& e:s.eras)
     std::stable_sort(e.clusters.begin(),e.clusters.end(),[&](int a,int b){
       return s.materials[s.clusters[a].material].blend()<s.materials[s.clusters[b].material].blend();
     });
+  for(size_t i=0;i<s.eras.size();i++)if((int)i!=s.trainEra){
+    auto t0=std::chrono::steady_clock::now();
+    buildShadow(s,(int)i);
+    fprintf(stderr,"shadow %s %.0f ms\n",s.eras[i].name.c_str(),std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count());
+  }
 }
 
 } // namespace tp

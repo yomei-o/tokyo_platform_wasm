@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>高円寺駅 — WASM ソフトウェア描画版</title>
+<style>
+  html,body{margin:0;height:100%;background:#0d0f12;color:#e9e4d8;overflow:hidden;
+    font:14px/1.6 "Hiragino Sans","Yu Gothic UI","Meiryo",sans-serif}
+  #view{position:fixed;inset:0;width:100%;height:100%;display:block;cursor:pointer;
+    image-rendering:auto;touch-action:none}
+  #loading{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
+    gap:14px;background:#0d0f12;transition:opacity .6s}
+  body.ready #loading{opacity:0;pointer-events:none}
+  #loading h1{margin:0;font-size:28px;font-weight:600;letter-spacing:.12em}
+  #loading .sub{opacity:.65;font-size:13px}
+  #track{width:min(420px,80vw);height:3px;background:#2a2e33;border-radius:2px;overflow:hidden}
+  #bar{height:100%;width:0;background:#e9b229;transition:width .3s}
+  #status{min-height:1.6em;opacity:.8;font-size:13px;text-align:center;padding:0 16px}
+  body.failed #status{color:#ff8a7a}
+  #help{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(10,12,14,.78);
+    padding:22px 28px;border-radius:10px;display:none;min-width:260px;backdrop-filter:blur(4px)}
+  body.ready.help #help{display:block}
+  #help h2{margin:0 0 8px;font-size:16px;font-weight:600}
+  #help kbd{display:inline-block;min-width:1.4em;padding:0 .35em;border:1px solid #6a6f75;border-radius:4px;
+    font:12px/1.6 ui-monospace,monospace;text-align:center;margin-right:.3em}
+  #help p{margin:4px 0}
+  #help .note{margin-top:12px;opacity:.6;font-size:12px}
+  #hud{position:fixed;left:16px;bottom:14px;display:flex;gap:12px;align-items:center;
+    text-shadow:0 1px 3px #000;opacity:0;transition:opacity .6s}
+  body.ready #hud{opacity:1}
+  #year{font-size:20px;font-weight:600;letter-spacing:.08em}
+  #cross{background:rgba(0,0,0,.35);color:inherit;border:1px solid rgba(255,255,255,.35);border-radius:16px;
+    padding:3px 12px;font:inherit;cursor:pointer}
+  #info{position:fixed;left:12px;top:10px;font:12px ui-monospace,monospace;text-shadow:0 1px 2px #000}
+  #credit{position:fixed;right:12px;bottom:10px;font-size:11px;opacity:.55;text-shadow:0 1px 2px #000}
+  #credit a{color:inherit}
+</style>
+</head>
+<body class="help">
+<canvas id="view"></canvas>
+<div id="loading">
+  <h1>高円寺駅</h1>
+  <div class="sub">WebGL / WebGPU を使わないソフトウェア描画版（C++ → WASM）</div>
+  <div id="track"><div id="bar"></div></div>
+  <div id="status">読み込み中</div>
+</div>
+<div id="help">
+  <h2>操作</h2>
+  <p><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> 歩く　<kbd>Shift</kbd> 速く　<kbd>C</kbd> しゃがむ</p>
+  <p>マウス（クリックで固定）または <kbd>←</kbd><kbd>→</kbd><kbd>↑</kbd><kbd>↓</kbd> で見回す</p>
+  <p><kbd>T</kbd> 2026年 ⇄ 2126年　<kbd>R</kbd> 最初の位置へ　<kbd>P</kbd> 計測表示　<kbd>H</kbd> この表示</p>
+  <p>スマホ: ドラッグで見回す、2本目の指を置くと前へ歩く</p>
+  <p class="note">クリックで開始</p>
+</div>
+<div id="hud"><span id="year">2026</span><button id="cross">年を渡る (T)</button></div>
+<div id="info" hidden></div>
+<div id="credit">原作 <a href="https://github.com/norio/tokyo-platform">norio/tokyo-platform</a> (MIT) ·
+  <a href="https://github.com/yomei-o/tokyo_platform_wasm">ソース</a></div>
+<script src="tokyo.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -2,11 +2,16 @@
   "name": "tokyo-platform-bake",
   "private": true,
   "type": "module",
-  "scripts": { "bake": "node bake.mjs" },
+  "scripts": {
+    "bake": "node bake.mjs"
+  },
   "dependencies": {
-    "three": "0.187.0",
-    "ktx-parse": "1.1.0",
     "@napi-rs/canvas": "1.2.1",
-    "esbuild": "0.25.10"
+    "esbuild": "0.25.10",
+    "ktx-parse": "1.1.0",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.55.0"
   }
 }
