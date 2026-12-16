@@ -110,7 +110,9 @@ function run(M:any){
   const ctx=view.getContext('2d')!
   document.body.classList.add('ready')
   const info=$('info')
+  const STEPS=[.25,.33,.4,.5,.6,.75,1]
   let scale=Number(params.get('scale')??0)||.5
+  let lastScale=0
   const adaptive=!params.get('scale')
   let showInfo=params.get('perf')==='1'
   info.hidden=!showInfo
@@ -171,10 +173,12 @@ function run(M:any){
     ctx.putImageData(img,0,0)
     const ms=performance.now()-t0
     avg=avg*.9+ms*.1
-    if(adaptive){
-      // Keep the frame near 30 ms by changing the render resolution.
-      if(avg>40&&scale>.2)scale=Math.max(.2,scale*.97)
-      else if(avg<24&&scale<1)scale=Math.min(1,scale*1.02)
+    if(adaptive&&now-lastScale>1500){
+      // Keep the frame near 30 ms with a few fixed resolution steps, changed
+      // at most every 1.5 s. Rescaling every frame made the picture shimmer.
+      const i=STEPS.indexOf(scale)
+      if(avg>42&&i>0){scale=STEPS[i-1];lastScale=now}
+      else if(avg<20&&i<STEPS.length-1){scale=STEPS[i+1];lastScale=now}
     }
     if(showInfo){
       const p=M._tp_info()>>2,f=heapF32()

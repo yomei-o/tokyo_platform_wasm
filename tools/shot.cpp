@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -56,6 +57,28 @@ int main(int argc,char** argv) {
   tp::DrawStats st;
   for(int k=0;k<3;k++)st=tp::render(scene,ei,cam,f,-20,true);
   tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);
+  if(getenv("TP_JITTER")){
+    // Walk forward slowly for 24 frames (30 fps) and diff the last two final
+    // frames: what still flickers once the history has settled.
+    f.taa=!getenv("TP_NOTAA");
+    std::vector<uint32_t> a;
+    tp::Camera c2=cam;
+    for(int k=0;k<24;k++){
+      c2.pos.z-=.04f;c2.pitch=cam.pitch+.004f*std::sin(k*.5f);c2.pos.y=cam.pos.y+.01f*std::sin(k*.7f);
+      a=f.rgba;
+      tp::render(scene,ei,c2,f,-20,true);
+      tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);
+    }
+    std::vector<uint8_t> d((size_t)W*H*3);
+    double sum=0;
+    for(size_t i=0;i<(size_t)W*H;i++)for(int k=0;k<3;k++){
+      int v=std::abs((int)((a[i]>>(8*k))&255)-(int)((f.rgba[i]>>(8*k))&255));
+      d[i*3+k]=(uint8_t)std::min(255,v*3);sum+=v;
+    }
+    std::string dn=std::string(argv[3])+".diff.png";
+    stbi_write_png(dn.c_str(),W,H,3,d.data(),W*3);
+    printf("mean abs diff between the last two frames %.2f\n",sum/(W*H*3.0));
+  }
   printf("render %.1f ms: %d clusters (%d occluded), %lld vertices, %d triangles, %d set up, %lld px tested, %lld shaded\n",
     st.ms,st.clusters,st.occluded,st.vertices,st.triangles,st.setup,st.tested,st.pixels);
   std::vector<uint8_t> px((size_t)W*H*3);

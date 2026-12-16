@@ -138,6 +138,12 @@ struct Frame {
   std::vector<float> color;   // linear RGB
   std::vector<float> depth;   // 1/w, 0 = empty
   std::vector<uint32_t> rgba; // final, for the canvas
+  // Temporal anti-aliasing (the original uses TRAA): sub-pixel jitter each
+  // frame, then blend with the previous frame reprojected through the depth.
+  bool taa=true;
+  std::vector<float> history,scratch;
+  struct View { Vec3 pos,right,up,back; float fx=1,fy=1,jx=0,jy=0; bool valid=false; } cur,prev;
+  unsigned frameNo=0;
   void resize(int W,int H);
 };
 
