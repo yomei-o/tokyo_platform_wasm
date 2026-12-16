@@ -18,7 +18,7 @@ const server=createServer(async(req,res)=>{
   res.writeHead(200,{'content-type':types[extname(p)]??'application/octet-stream'});res.end(body)
 }).listen(0,'127.0.0.1')
 await new Promise(r=>server.once('listening',r))
-const url=`http://127.0.0.1:${server.address().port}/${process.env.QUERY??''}`
+const url=process.env.URL??`http://127.0.0.1:${server.address().port}/${process.env.QUERY??''}`
 const chrome=process.env.CHROME??'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe'
 const browser=await chromium.launch({executablePath:chrome,headless:true,
   args:['--disable-gpu','--disable-webgl','--disable-3d-apis','--disable-webgpu']})
