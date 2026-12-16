@@ -151,6 +151,8 @@ API void tp_finish(int startFuture) {
 
 // ---- running
 
+API void tp_threads(int n) { setThreads(n); }
+
 API void tp_key(int key,int down) {
   if(!app||key<0||key>=16)return;
   app->walk.keys[key]=down!=0;

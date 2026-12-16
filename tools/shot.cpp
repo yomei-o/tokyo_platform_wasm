@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <string>
+#include <thread>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
 
@@ -49,6 +50,8 @@ int main(int argc,char** argv) {
   lap("shadows");
   int ei=0;
   for(size_t i=0;i<scene.eras.size();i++)if(scene.eras[i].name==era)ei=(int)i;
+  tp::setThreads(getenv("TP_THREADS")?atoi(getenv("TP_THREADS")):(int)std::thread::hardware_concurrency());
+  printf("%d threads\n",tp::threadCount());
   tp::Frame f;f.resize(W,H);
   tp::DrawStats st;
   for(int k=0;k<3;k++)st=tp::render(scene,ei,cam,f,-20,true);

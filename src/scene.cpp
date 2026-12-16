@@ -21,7 +21,7 @@ static float halfToFloat(uint16_t h) {
   uint32_t s=(h>>15)&1,e=(h>>10)&31,m=h&1023;
   float v;
   if(e==0)v=std::ldexp((float)m,-24);
-  else if(e==31)v=m?NAN:INFINITY;
+  else if(e==31)v=65504;  // no Inf/NaN in the probe data
   else v=std::ldexp((float)(m|1024),(int)e-25);
   return s?-v:v;
 }

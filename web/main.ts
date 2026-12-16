@@ -5,6 +5,15 @@ import { walkScene, type Sink, type MeshData } from '../bake/export'
 import { readTexture } from './ktx'
 
 declare const createTokyo:(opts?:object)=>Promise<any>
+declare const TOKYO_THREADS:number
+
+// Views of the WASM memory. With threads it is a growable SharedArrayBuffer,
+// so take the buffer fresh each time instead of trusting HEAPU8.
+let M_:any=null
+function heapBuffer():ArrayBuffer{return (M_.wasmMemory?.buffer??M_.HEAPU8.buffer) as ArrayBuffer}
+let u8:Uint8Array|null=null,f32:Float32Array|null=null
+function heapU8(){const b=heapBuffer();if(!u8||u8.buffer!==b)u8=new Uint8Array(b);return u8}
+function heapF32(){const b=heapBuffer();if(!f32||f32.buffer!==b)f32=new Float32Array(b);return f32}
 
 const $=(id:string)=>document.getElementById(id)!
 const params=new URLSearchParams(location.search)
@@ -29,7 +38,7 @@ class WasmSink implements Sink {
     if(!a)return 0
     const b=new Uint8Array(a.buffer,a.byteOffset,a.byteLength)
     const p=this.M._malloc(Math.max(4,b.length))
-    this.M.HEAPU8.set(b,p)
+    heapU8().set(b,p)
     return p
   }
   begin(eras:string[]){
@@ -65,6 +74,8 @@ async function boot(){
     createTokyo(),fetchBytes('daylight.bin'),fetchBytes('afterlight.bin'),
     fetchBytes('sky_sunrise.bin'),fetchBytes('sky_summer.bin')
   ])
+  M_=M
+  M._tp_threads(TOKYO_THREADS)
   progress(5,'駅を組み立て中（元の TypeScript をそのまま実行）')
   await yieldPage()
   const steps=['surfaces','present model','present batched','future batched','future plants','train']
@@ -146,6 +157,7 @@ function run(M:any){
   view.addEventListener('pointercancel',end)
 
   let prev=performance.now(),avg=40
+  let img:ImageData|null=null
   function frame(now:number){
     const dt=Math.min(.072,(now-prev)/1000)
     prev=now
@@ -153,7 +165,9 @@ function run(M:any){
     if(view.width!==cw||view.height!==ch){view.width=cw;view.height=ch}
     const t0=performance.now()
     const ptr=M._tp_frame(dt,cw,ch)
-    const img=new ImageData(new Uint8ClampedArray(M.HEAPU8.buffer,ptr,cw*ch*4),cw,ch)
+    // ImageData cannot wrap shared memory: copy the frame out.
+    if(!img||img.width!==cw||img.height!==ch)img=new ImageData(cw,ch)
+    img.data.set(heapU8().subarray(ptr,ptr+cw*ch*4))
     ctx.putImageData(img,0,0)
     const ms=performance.now()-t0
     avg=avg*.9+ms*.1
@@ -163,12 +177,12 @@ function run(M:any){
       else if(avg<24&&scale<1)scale=Math.min(1,scale*1.02)
     }
     if(showInfo){
-      const p=M._tp_info()>>2,f=M.HEAPF32
-      info.textContent=`${cw}x${ch}  ${avg.toFixed(1)} ms  `+
+      const p=M._tp_info()>>2,f=heapF32()
+      info.textContent=`${cw}x${ch}  ${avg.toFixed(1)} ms  ${TOKYO_THREADS} threads  `+
         `${f[p+1]} clusters  ${f[p+2]} tris  ${(f[p+3]/1000).toFixed(0)}k px  `+
         `x ${f[p+4].toFixed(2)} z ${f[p+5].toFixed(2)}  scene ${f[p+9].toFixed(2)}M tris`
     }
-    $('year').textContent=M.HEAPF32[(M._tp_info()>>2)+6]?'2126':'2026'
+    $('year').textContent=heapF32()[(M._tp_info()>>2)+6]?'2126':'2026'
     requestAnimationFrame(frame)
   }
   requestAnimationFrame(frame)

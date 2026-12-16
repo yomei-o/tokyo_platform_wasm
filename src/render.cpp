@@ -7,6 +7,13 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
+#include <array>
+#include <memory>
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
 
 namespace tp {
 
@@ -299,7 +306,11 @@ void buildShadow(Scene& s,int ei) {
 
 namespace {
 
-struct Item { int c; float d; Vec3 off; };
+struct Item { int c; float d; Vec3 off; int slot; };
+
+// Camera-space position of a vertex (x,y pre-scaled by the focal lengths,
+// w = depth) and, when in front of the near plane, its screen position.
+struct CV { float x,y,w,sx,sy,q; };
 
 struct View {
   const Scene* s;
@@ -309,6 +320,11 @@ struct View {
   float fx,fy;
   int W,H;
   std::vector<Item> opaque,blended;
+  // Vertices are transformed once per frame, by the first band that needs a
+  // cluster; other bands wait for it. state: 0 none, 1 busy, 2 ready.
+  std::vector<size_t> base;
+  CV* cv=nullptr;
+  std::unique_ptr<std::atomic<int>[]> state;
 };
 
 // Draw rows [y0,y1) of the frame: opaque front to back, sky, then glass back to front.
@@ -333,9 +349,6 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
     return tileMin[t];
   };
   const float nearZ=cam.nearZ;
-  // Camera-space position of a vertex: x,y pre-scaled by the focal lengths, w = depth.
-  struct CV { float x,y,w; };
-  std::vector<CV> cv;
   std::vector<Vtx> extra;
   extra.reserve(8);
   auto toCam=[&](float x,float y,float z,CV& o){
@@ -393,9 +406,22 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
     c.y0=y0;c.y1=y1;c.tileDirty=dirty.data();c.tilesW=tilesW;c.counters=counters;
     bool cullBack=!(m.flags&M_DOUBLE);
     size_t nv=cl.v.size();
-    cv.resize(nv);
-    for(size_t i=0;i<nv;i++){const Vtx& v=cl.v[i];toCam(v.x+it.off.x,v.y+it.off.y,v.z+it.off.z,cv[i]);}
-    counters[3]+=nv;
+    CV* cv=V.cv+V.base[it.slot];
+    {
+      std::atomic<int>& stt=V.state[it.slot];
+      int expect=0;
+      if(stt.load(std::memory_order_acquire)!=2){
+        if(stt.compare_exchange_strong(expect,1)){
+          for(size_t i=0;i<nv;i++){
+            const Vtx& v=cl.v[i];CV& o=cv[i];
+            toCam(v.x+it.off.x,v.y+it.off.y,v.z+it.off.z,o);
+            if(o.w>nearZ){o.q=1/o.w;o.sx=(o.x*o.q*.5f+.5f)*W;o.sy=(.5f-o.y*o.q*.5f)*H;}
+          }
+          counters[3]+=nv;
+          stt.store(2,std::memory_order_release);
+        }else while(stt.load(std::memory_order_acquire)!=2)std::this_thread::yield();
+      }
+    }
     size_t nIdx=cl.idx.size();
     if(m.thin&&!c.blend){
       // Far grass and pond weed: draw a leading share of the blades only.
@@ -423,7 +449,9 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
       if(p0.y<-p0.w&&p1.y<-p1.w&&p2.y<-p2.w)continue;
       SV sv[4];int n=0;
       if(inside==3){
-        toScreen(p0,&cl.v[i0],sv[0]);toScreen(p1,&cl.v[i1],sv[1]);toScreen(p2,&cl.v[i2],sv[2]);n=3;
+        // Rows of this band only.
+        if(std::max({p0.sy,p1.sy,p2.sy})<y0-.5f||std::min({p0.sy,p1.sy,p2.sy})>y1+.5f)continue;
+        sv[0]={p0.sx,p0.sy,p0.q,&cl.v[i0]};sv[1]={p1.sx,p1.sy,p1.q,&cl.v[i1]};sv[2]={p2.sx,p2.sy,p2.q,&cl.v[i2]};n=3;
       }else{
         // Near-plane clip: new vertices interpolate the source vertices.
         extra.clear();
@@ -491,6 +519,72 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
 
 } // namespace
 
+
+// ---- a small pool: run(n, f) calls f(0..n-1) on the workers and the caller.
+namespace {
+class Pool {
+ public:
+  void setThreads(int n){
+    stop();
+    for(int i=0;i<n-1;i++)workers.emplace_back([this]{loop();});
+  }
+  int threads() const { return (int)workers.size()+1; }
+  void run(int n,const std::function<void(int)>& f){
+    if(workers.empty()||n<=1){for(int i=0;i<n;i++)f(i);return;}
+    {
+      std::lock_guard<std::mutex> l(m);
+      job=&f;count=n;next=0;pending=n;gen++;
+    }
+    wake.notify_all();
+    work();
+    std::unique_lock<std::mutex> l(m);
+    done.wait(l,[&]{return pending==0;});
+    job=nullptr;
+  }
+  ~Pool(){stop();}
+ private:
+  void work(){
+    for(;;){
+      int i=next.fetch_add(1);
+      if(i>=count)break;
+      (*job)(i);
+      std::lock_guard<std::mutex> l(m);
+      if(--pending==0)done.notify_all();
+    }
+  }
+  void loop(){
+    int seen=0;
+    for(;;){
+      {
+        std::unique_lock<std::mutex> l(m);
+        wake.wait(l,[&]{return quit||gen!=seen;});
+        if(quit)return;
+        seen=gen;
+      }
+      work();
+    }
+  }
+  void stop(){
+    {std::lock_guard<std::mutex> l(m);quit=true;}
+    wake.notify_all();
+    for(auto& t:workers)t.join();
+    workers.clear();
+    quit=false;
+  }
+  std::vector<std::thread> workers;
+  std::mutex m;
+  std::condition_variable wake,done;
+  const std::function<void(int)>* job=nullptr;
+  int count=0,pending=0,gen=0;
+  std::atomic<int> next{0};
+  bool quit=false;
+};
+Pool g_pool;
+}
+
+void setThreads(int n){ g_pool.setThreads(std::max(1,n)); }
+int threadCount(){ return g_pool.threads(); }
+
 DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,bool train) {
   auto t0=std::chrono::steady_clock::now();
   DrawStats st;
@@ -516,6 +610,7 @@ DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,b
     Vec3 nv{V.fwd.x>0?mn.x:mx.x,V.fwd.y>0?mn.y:mx.y,V.fwd.z>0?mn.z:mx.z};
     return dot(nv-cam.pos,V.fwd)<=cam.farZ;
   };
+  size_t total=0;
   auto collect=[&](const std::vector<int>& list,Vec3 off){
     for(int ci:list){
       const Cluster& cl=s.clusters[ci];
@@ -524,17 +619,35 @@ DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,b
       Vec3 n{std::clamp(cam.pos.x,mn.x,mx.x),std::clamp(cam.pos.y,mn.y,mx.y),std::clamp(cam.pos.z,mn.z,mx.z)};
       Vec3 c=n-cam.pos;
       float d=dot(c,c);
-      if(s.materials[cl.material].blend()){Vec3 m=(mn+mx)*.5f-cam.pos;V.blended.push_back({ci,dot(m,m),off});}
-      else V.opaque.push_back({ci,d,off});
+      int slot=(int)V.base.size();
+      V.base.push_back(total);total+=cl.v.size();
+      if(s.materials[cl.material].blend()){Vec3 m=(mn+mx)*.5f-cam.pos;V.blended.push_back({ci,dot(m,m),off,slot});}
+      else V.opaque.push_back({ci,d,off,slot});
     }
   };
   collect(V.e->clusters,{0,0,0});
   if(train&&s.trainEra>=0&&!V.e->future)collect(s.eras[s.trainEra].clusters,{-5.99f,0,trainZ});
   std::sort(V.opaque.begin(),V.opaque.end(),[](const Item& a,const Item& b){return a.d<b.d;});
+  static std::vector<CV> cvStore;   // kept between frames: tens of MB
+  if(cvStore.size()<total)cvStore.resize(total+total/4);
+  V.cv=cvStore.data();
+  V.state.reset(new std::atomic<int>[V.base.size()]);
+  for(size_t i=0;i<V.base.size();i++)V.state[i].store(0);
   std::sort(V.blended.begin(),V.blended.end(),[](const Item& a,const Item& b){return a.d>b.d;});
-  long long counters[4]={0,0,0,0};
-  drawBand(V,f,0,f.h,st,counters);
-  st.tested=counters[0];st.pixels=counters[1];st.setup=(int)counters[2];st.vertices=counters[3];
+  // Horizontal bands, a few per thread so that busy rows (the platform) and
+  // empty ones (sky) even out. Band edges sit on tile rows.
+  int nb=g_pool.threads()==1?1:std::min(g_pool.threads()*3,(f.h+TILE-1)/TILE);
+  int rows=((f.h+TILE-1)/TILE+nb-1)/nb*TILE;
+  nb=(f.h+rows-1)/rows;
+  std::vector<DrawStats> bs(nb);
+  std::vector<std::array<long long,4>> bc(nb,{0,0,0,0});
+  g_pool.run(nb,[&](int b){
+    drawBand(V,f,b*rows,std::min(f.h,(b+1)*rows),bs[b],bc[b].data());
+  });
+  for(int b=0;b<nb;b++){
+    st.clusters+=bs[b].clusters;st.triangles+=bs[b].triangles;st.occluded+=bs[b].occluded;
+    st.tested+=bc[b][0];st.pixels+=bc[b][1];st.setup+=(int)bc[b][2];st.vertices+=bc[b][3];
+  }
   st.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-t0).count();
   return st;
 }
@@ -543,7 +656,9 @@ DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,b
 void tonemap(const Scene& s,int ei,Frame& f,float ab) {
   float exposure=s.eras[ei].exposure;
   const int W=f.w,H=f.h;
-  for(int y=0;y<H;y++)for(int x=0;x<W;x++){
+  int nb=std::min(H,g_pool.threads()*2);
+  g_pool.run(nb,[&](int b){
+  for(int y=H*b/nb;y<H*(b+1)/nb;y++)for(int x=0;x<W;x++){
     size_t i=(size_t)y*W+x;
     float lx=2*(x+.5f)/W-1,ly=2*(y+.5f)/H-1;
     float r2=lx*lx+ly*ly;
@@ -576,6 +691,7 @@ void tonemap(const Scene& s,int ei,Frame& f,float ab) {
     }
     f.rgba[i]=px;
   }
+  });
 }
 
 } // namespace tp

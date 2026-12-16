@@ -57,7 +57,30 @@
 <div id="info" hidden></div>
 <div id="credit">原作 <a href="https://github.com/norio/tokyo-platform">norio/tokyo-platform</a> (MIT) ·
   <a href="https://github.com/yomei-o/tokyo_platform_wasm">ソース</a></div>
-<script src="tokyo.js"></script>
-<script src="app.js"></script>
+<script>
+// Threads need cross-origin isolation. GitHub Pages cannot send the headers,
+// so sw.js adds them and the page reloads once under its control.
+(function(){
+  const q=new URLSearchParams(location.search)
+  const want=!q.has('st')&&(navigator.hardwareConcurrency||1)>1
+  if(want&&!self.crossOriginIsolated&&'serviceWorker' in navigator&&window.isSecureContext&&!sessionStorage.getItem('swReload')){
+    navigator.serviceWorker.register('sw.js').then(r=>{
+      sessionStorage.setItem('swReload','1')
+      if(navigator.serviceWorker.controller)location.reload()
+      else navigator.serviceWorker.addEventListener('controllerchange',()=>location.reload())
+    }).catch(()=>load(false))
+    return
+  }
+  sessionStorage.removeItem('swReload')
+  load(want&&self.crossOriginIsolated)
+  function load(mt){
+    window.TOKYO_THREADS=mt?Math.min(8,navigator.hardwareConcurrency||4):1
+    const a=document.createElement('script')
+    a.src=mt?'tokyo_mt.js':'tokyo.js'
+    a.onload=()=>{const b=document.createElement('script');b.src='app.js';document.body.appendChild(b)}
+    document.body.appendChild(a)
+  }
+})()
+</script>
 </body>
 </html>

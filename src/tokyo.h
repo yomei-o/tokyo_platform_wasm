@@ -146,5 +146,7 @@ struct DrawStats { int clusters=0,triangles=0,setup=0,occluded=0; double ms=0; l
 // Render one era (and the train when trainZ is given) into f.color, then tone map into f.rgba.
 DrawStats render(const Scene& s,int era,const Camera& cam,Frame& f,float trainZ,bool train);
 void tonemap(const Scene& s,int era,Frame& f,float mixFuture);
+void setThreads(int n);   // render / tonemap workers, including the caller
+int threadCount();
 
 } // namespace tp
