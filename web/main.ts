@@ -114,6 +114,15 @@ const KEYS:Record<string,number>={KeyW:0,KeyA:1,KeyS:2,KeyD:3,ShiftLeft:4,ShiftR
 function run(M:any){
   const view=$('view') as HTMLCanvasElement
   const ctx=view.getContext('2d')!
+  // Say plainly how the picture is made: the view canvas is a plain 2D
+  // canvas fed by the C++ rasterizer; WebGL/WebGPU are never requested.
+  const probe=document.createElement('canvas')
+  const glAvail=!!(probe.getContext('webgl2')||probe.getContext('webgl'))
+  let gpuAvail=false
+  ;(navigator as any).gpu?.requestAdapter().then((a:any)=>{gpuAvail=!!a},()=>{})
+  const kind=ctx instanceof CanvasRenderingContext2D?'Canvas 2D':'?'
+  const engine=$('engine')
+  let engineAt=0
   document.body.classList.add('ready')
   const info=$('info')
   const STEPS=[.25,.33,.4,.5,.6,.75,1]
@@ -193,6 +202,11 @@ function run(M:any){
       info.textContent=`${cw}x${ch}  ${avg.toFixed(1)} ms  ${TOKYO_THREADS} threads  `+
         `${f[p+1]} clusters  ${f[p+2]} tris  ${(f[p+3]/1000).toFixed(0)}k px  `+
         `x ${f[p+4].toFixed(2)} z ${f[p+5].toFixed(2)}  scene ${f[p+9].toFixed(2)}M tris`
+    }
+    if(now-engineAt>500){
+      engineAt=now
+      engine.innerHTML=`描画: <b>WebGL・WebGPU なし</b> — CPU（C++→WASM, ${TOKYO_THREADS} スレッド）で描いて ${kind} に転送 · `+
+        `${cw}×${ch} ${avg.toFixed(0)} ms · このブラウザの WebGL ${glAvail?'あり':'なし'} / WebGPU ${gpuAvail?'あり':'なし'}（どちらも未使用）`
     }
     $('year').textContent=heapF32()[(M._tp_info()>>2)+6]?'2126':'2026'
     requestAnimationFrame(frame)
