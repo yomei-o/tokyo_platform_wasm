@@ -2,6 +2,7 @@
 // The scene itself is built by the original TypeScript (upstream/src) and
 // arrives as one TKPS buffer (bake/export.ts). Nothing here needs a GPU.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -20,6 +21,21 @@ struct Vec3 {
 inline float dot(Vec3 a,Vec3 b) { return a.x*b.x+a.y*b.y+a.z*b.z; }
 inline Vec3 cross(Vec3 a,Vec3 b) { return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x}; }
 Vec3 normalize(Vec3 v);
+
+inline uint16_t octEncode(Vec3 n) {
+  float s=std::fabs(n.x)+std::fabs(n.y)+std::fabs(n.z);
+  float x=n.x/s,y=n.y/s;
+  if(n.z<0){float ox=x;x=(1-std::fabs(y))*(ox>=0?1:-1);y=(1-std::fabs(ox))*(y>=0?1:-1);}
+  int qx=(int)std::lround((x*.5f+.5f)*255),qy=(int)std::lround((y*.5f+.5f)*255);
+  return (uint16_t)(qx|(qy<<8));
+}
+inline Vec3 octDecode(uint16_t e) {
+  float x=(e&255)/255.f*2-1,y=(e>>8)/255.f*2-1;
+  float z=1-std::fabs(x)-std::fabs(y);
+  if(z<0){float ox=x;x=(1-std::fabs(y))*(ox>=0?1:-1);y=(1-std::fabs(ox))*(y>=0?1:-1);}
+  float l=std::sqrt(x*x+y*y+z*z);
+  return {x/l,y/l,z/l};
+}
 
 // Texture: RGBA8, row 0 = top of the image, with a full mip chain.
 struct Texture {
@@ -55,7 +71,7 @@ struct Vtx {
   uint16_t amb[3];   // indirect light * albedo, fixed point 1/2048
   uint16_t dir[3];   // sun irradiance * albedo / pi (before shadow), 1/2048
   uint16_t em;       // emissive gain, 1/2048
-  uint16_t pad;
+  uint16_t nrm;      // octahedral normal, 8+8 bits (shadow normal offset)
 };
 static_assert(sizeof(Vtx)==36,"Vtx layout");
 
@@ -141,7 +157,9 @@ struct Frame {
   // Temporal anti-aliasing (the original uses TRAA): sub-pixel jitter each
   // frame, then blend with the previous frame reprojected through the depth.
   bool taa=true;
-  std::vector<float> history,scratch;
+  std::vector<float> history,scratch,histW;   // histW: view depth of the history, 0 = sky
+  std::vector<uint8_t> dyn,histDyn;            // pixel shows the moving train
+  int era=-1;
   struct View { Vec3 pos,right,up,back; float fx=1,fy=1,jx=0,jy=0; bool valid=false; } cur,prev;
   unsigned frameNo=0;
   void resize(int W,int H);

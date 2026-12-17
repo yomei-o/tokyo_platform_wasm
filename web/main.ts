@@ -16,6 +16,12 @@ function heapU8(){const b=heapBuffer();if(!u8||u8.buffer!==b)u8=new Uint8Array(b
 function heapF32(){const b=heapBuffer();if(!f32||f32.buffer!==b)f32=new Float32Array(b);return f32}
 
 const $=(id:string)=>document.getElementById(id)!
+const stage=document.getElementById('stage')!
+function toggleFull(){
+  const d=document as any,el=stage as any
+  if(d.fullscreenElement||d.webkitFullscreenElement)(d.exitFullscreen||d.webkitExitFullscreen).call(d)
+  else (el.requestFullscreen||el.webkitRequestFullscreen).call(el)
+}
 const params=new URLSearchParams(location.search)
 const startFuture=params.get('year')==='2126'
 const status=$('status'),bar=$('bar') as HTMLElement
@@ -133,12 +139,14 @@ function run(M:any){
     if(e.code==='KeyT')M._tp_travel()
     else if(e.code==='KeyR')M._tp_restart()
     else if(e.code==='KeyH')document.body.classList.toggle('help')
+    else if(e.code==='KeyF')toggleFull()
     else if(e.code==='KeyP'){showInfo=!showInfo;info.hidden=!showInfo}
     else if(e.code==='Escape')document.body.classList.add('help')
   })
   window.addEventListener('keyup',e=>{if(e.code in KEYS)M._tp_key(KEYS[e.code],0)})
   window.addEventListener('blur',()=>{for(const k of Object.values(KEYS))M._tp_key(k,0)})
   $('cross').addEventListener('click',e=>{e.stopPropagation();M._tp_travel()})
+  $('full').addEventListener('click',e=>{e.stopPropagation();toggleFull()})
 
   // Touch: drag to look, hold a second finger to walk forward.
   const touches=new Map<number,{x:number,y:number}>()
@@ -163,7 +171,7 @@ function run(M:any){
   function frame(now:number){
     const dt=Math.min(.072,(now-prev)/1000)
     prev=now
-    const cw=Math.max(1,Math.round(innerWidth*scale)),ch=Math.max(1,Math.round(innerHeight*scale))
+    const cw=Math.max(1,Math.round(stage.clientWidth*scale)),ch=Math.max(1,Math.round(stage.clientHeight*scale))
     if(view.width!==cw||view.height!==ch){view.width=cw;view.height=ch}
     const t0=performance.now()
     const ptr=M._tp_frame(dt,cw,ch)

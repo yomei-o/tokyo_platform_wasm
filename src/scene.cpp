@@ -326,7 +326,11 @@ void addMesh(Scene& s,int era,int material,size_t nv,size_t ni,const float* pos,
     v.amb[0]=fix(amb.x);v.amb[1]=fix(amb.y);v.amb[2]=fix(amb.z);
     v.dir[0]=fix(dir.x);v.dir[1]=fix(dir.y);v.dir[2]=fix(dir.z);
     v.em=fix(gain?gain[i]:1);
-    v.pad=0;
+    // Shadow lookups are pushed off the surface along this normal. A two-sided
+    // sheet is lit on whichever face looks at the sun.
+    Vec3 sn=n;
+    if(dbl&&dot(sn,e.sun)<0)sn=sn*-1;
+    v.nrm=octEncode(sn);
   }
   // Cut into clusters by triangle centroid.
   std::map<std::pair<int,int>,int> cells;

@@ -6,7 +6,7 @@
 **デモ: https://yomei-o.github.io/tokyo_platform_wasm/** ・ [2126年から始める](https://yomei-o.github.io/tokyo_platform_wasm/?year=2126) ・
 [計測表示つき](https://yomei-o.github.io/tokyo_platform_wasm/?perf=1)
 
-操作: クリックで開始、`WASD` で歩く、マウスで見回す、`T` で年を渡る、`P` で計測表示（解像度・ms・スレッド数）。
+操作: クリックで開始、`WASD` で歩く、マウスで見回す、`T` で年を渡る、`P` で計測表示（解像度・ms・スレッド数）、`F` か下のボタンで全画面（最初は 16:9 の枠で、軽い）。
 
 - シーン（駅・街・電車・2126年の植物）は、元の TypeScript（`upstream/src`）がブラウザ上でそのまま作ります。GPU は使いません。
 - 描画は C++ のソフトウェアラスタライザ（`src/`）です。光は元の probe（`daylight.bin` / `afterlight.bin`）と、太陽の影マップから計算します。

@@ -63,8 +63,8 @@ int main(int argc,char** argv) {
     f.taa=!getenv("TP_NOTAA");
     std::vector<uint32_t> a;
     tp::Camera c2=cam;
-    for(int k=0;k<24;k++){
-      c2.pos.z-=.04f;c2.pitch=cam.pitch+.004f*std::sin(k*.5f);c2.pos.y=cam.pos.y+.01f*std::sin(k*.7f);
+    for(int k=0;k<48;k++){
+      if(!getenv("TP_STILL")){c2.pos.z-=.04f;c2.pitch=cam.pitch+.004f*std::sin(k*.5f);c2.pos.y=cam.pos.y+.01f*std::sin(k*.7f);}
       a=f.rgba;
       tp::render(scene,ei,c2,f,-20,true);
       tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);

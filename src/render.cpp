@@ -31,6 +31,7 @@ namespace {
 float g_lodNear=getenv("TP_LOD")?(float)atof(getenv("TP_LOD")):14.f;
 bool g_flat=getenv("TP_FLAT")!=nullptr;
 bool g_noraster=getenv("TP_NORASTER")!=nullptr;
+bool g_noshadow=getenv("TP_NOSHADOW")!=nullptr;
 float g_lut[256];
 struct LutInit{LutInit(){for(int i=0;i<256;i++){float c=i/255.f;g_lut[i]=c<=.04045f?c/12.92f:std::pow((c+.055f)/1.055f,2.4f);}}} g_lutInit;
 float g_lin[256];
@@ -89,6 +90,8 @@ struct DrawCtx {
   bool blend,additive,cutout,depthWrite,basic,useShadow;
   float alphaTest,opacity;
   float shadowPerDepth;  // half a pixel's footprint in shadow texels, per metre of depth
+  float texelM;          // one shadow texel in metres
+  uint8_t dynamic;       // moving object (the train): no history reuse
   int y0,y1;            // band rows
   uint8_t* tileDirty;
   int tilesW;
@@ -122,7 +125,11 @@ inline void vertexAttrs(const DrawCtx& c,const Vtx& v,float q,float* a) {
   a[A_DR]=v.dir[0]*k;a[A_DG]=v.dir[1]*k;a[A_DB]=v.dir[2]*k;
   a[A_EM]=v.em*k;
   const float* m=c.shadow->m;
-  float x=v.x+c.off.x,y=v.y+c.off.y,z=v.z+c.off.z;
+  // Normal offset: lift the lookup off the surface by about the filter
+  // footprint, so the soft PCF taps never land inside the receiver itself.
+  Vec3 n=octDecode(v.nrm);
+  float off=(1.2f+std::max(.8f,c.shadowPerDepth/q))*c.texelM;
+  float x=v.x+c.off.x+n.x*off,y=v.y+c.off.y+n.y*off,z=v.z+c.off.z+n.z*off;
   a[A_LX]=(m[0]*x+m[1]*y+m[2]*z+m[3])*q;
   a[A_LY]=(m[4]*x+m[5]*y+m[6]*z+m[7])*q;
   a[A_LZ]=(m[8]*x+m[9]*y+m[10]*z+m[11])*q;
@@ -209,7 +216,7 @@ void rasterTri(DrawCtx& c,const SV& v0,const SV& v1,const SV& v2) {
       float cr,cg,cb;
       if(c.basic){cr=r*a[A_AR]*w;cg=g*a[A_AG]*w;cb=b*a[A_AB]*w;}
       else{
-        float sh=c.useShadow?shadowAt(*c.shadow,a[A_LX]*w,a[A_LY]*w,a[A_LZ]*w,w*c.shadowPerDepth):1;
+        float sh=c.useShadow&&!g_noshadow?shadowAt(*c.shadow,a[A_LX]*w,a[A_LY]*w,a[A_LZ]*w,w*c.shadowPerDepth):1;
         cr=r*(a[A_AR]+a[A_DR]*sh)*w;
         cg=g*(a[A_AG]+a[A_DG]*sh)*w;
         cb=b*(a[A_AB]+a[A_DB]*sh)*w;
@@ -226,9 +233,11 @@ void rasterTri(DrawCtx& c,const SV& v0,const SV& v1,const SV& v2) {
         if(c.additive){o[0]+=cr*op;o[1]+=cg*op;o[2]+=cb*op;}
         else{o[0]+=(cr-o[0])*op;o[1]+=(cg-o[1])*op;o[2]+=(cb-o[2])*op;}
         if(c.depthWrite&&op>.5f){depth[i]=q;dirtyRow[x/TILE]=1;}
+        if(c.dynamic)f.dyn[i]=1;
       }else{
         o[0]=cr;o[1]=cg;o[2]=cb;
         depth[i]=q;dirtyRow[x/TILE]=1;
+        f.dyn[i]=c.dynamic;
       }
     }
   }
@@ -344,6 +353,7 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
   const int W=V.W,H=V.H;
   const Camera& cam=V.cam;
   for(int y=y0;y<y1;y++)std::fill(f.depth.begin()+(size_t)y*W,f.depth.begin()+(size_t)(y+1)*W,0.f);
+  std::fill(f.dyn.begin()+(size_t)y0*W,f.dyn.begin()+(size_t)y1*W,(uint8_t)0);
   // Coarse depth: the farthest (smallest q) value in each tile, recomputed when dirty.
   int tilesW=(W+TILE-1)/TILE,tilesH=(H+TILE-1)/TILE;
   std::vector<uint8_t> dirty((size_t)tilesW*tilesH,0);
@@ -417,7 +427,9 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
       // m[0..2] scales metres to shadow texels; one pixel spans 2/(fy*H) m per metre of depth.
       float texPerM=std::sqrt(e.shadow.m[0]*e.shadow.m[0]+e.shadow.m[1]*e.shadow.m[1]+e.shadow.m[2]*e.shadow.m[2]);
       c.shadowPerDepth=texPerM*2/(V.fy*H)*.5f;
+      c.texelM=1/texPerM;
     }
+    c.dynamic=(it.off.x!=0||it.off.y!=0||it.off.z!=0)?1:0;
     c.y0=y0;c.y1=y1;c.tileDirty=dirty.data();c.tilesW=tilesW;c.counters=counters;
     bool cullBack=!(m.flags&M_DOUBLE);
     size_t nv=cl.v.size();
@@ -485,7 +497,7 @@ void drawBand(const View& V,Frame& f,int y0,int y1,DrawStats& st,long long* coun
             r.x=a.x+(b.x-a.x)*u;r.y=a.y+(b.y-a.y)*u;r.z=a.z+(b.z-a.z)*u;
             r.u=a.u+(b.u-a.u)*u;r.v=a.v+(b.v-a.v)*u;
             for(int q=0;q<3;q++){r.amb[q]=(uint16_t)(a.amb[q]+(b.amb[q]-a.amb[q])*u+.5f);r.dir[q]=(uint16_t)(a.dir[q]+(b.dir[q]-a.dir[q])*u+.5f);}
-            r.em=(uint16_t)(a.em+(b.em-a.em)*u+.5f);r.pad=0;
+            r.em=(uint16_t)(a.em+(b.em-a.em)*u+.5f);r.nrm=a.nrm;
             extra.push_back(r);
             vc[n]=&extra.back();n++;
           }
@@ -600,40 +612,61 @@ Pool g_pool;
 void setThreads(int n){ g_pool.setThreads(std::max(1,n)); }
 int threadCount(){ return g_pool.threads(); }
 
-// Blend this frame with the previous one, reprojected through the depth
-// buffer (the scene is static; the passing train relies on the clamp).
-// History is clipped to the 3x3 neighbourhood so nothing smears.
+// Blend this frame with the previous one, reprojected through the depth buffer.
+// The station does not move, so where the previous frame saw the same surface
+// (its depth there matches) the history is kept as is: sub-pixel slivers such
+// as a sunlit flange edge then settle into a faint steady line instead of
+// blinking. Elsewhere (disocclusion, the passing train) the history is
+// clipped to this frame's 3x3 neighbourhood so nothing smears.
 static void resolveTemporal(Frame& f) {
   const int W=f.w,H=f.h;
   size_t n=(size_t)W*H*3;
-  if(f.history.size()!=n||!f.prev.valid){f.history=f.color;return;}
+  if(f.history.size()!=n||!f.prev.valid||f.histW.size()!=(size_t)W*H){
+    f.history=f.color;
+    f.histW.resize((size_t)W*H);
+    for(size_t i=0;i<(size_t)W*H;i++)f.histW[i]=f.depth[i]>0?1/f.depth[i]:0;
+    f.histDyn=f.dyn;
+    return;
+  }
   f.scratch.resize(n);
+  std::vector<float> newW((size_t)W*H);
   const Frame::View& c=f.cur;const Frame::View& p=f.prev;
   int nb=std::min(H,g_pool.threads()*2);
   g_pool.run(nb,[&](int b){
     for(int y=H*b/nb;y<H*(b+1)/nb;y++)for(int x=0;x<W;x++){
       size_t i=(size_t)y*W+x;
       const float* cc=&f.color[i*3];
+      float* out=&f.scratch[i*3];
+      float q=f.depth[i];
+      newW[i]=q>0?1/q:0;
+      auto keep=[&]{out[0]=cc[0];out[1]=cc[1];out[2]=cc[2];};
       // World point (or direction, for the sky) under this pixel's centre, unjittered.
       float nx=(2*(x+.5f-c.jx)/W-1)/c.fx,ny=(1-2*(y+.5f-c.jy)/H)/c.fy;
       Vec3 dir=c.right*nx+c.up*ny-c.back;
-      float q=f.depth[i];
-      float px,py;
+      float px,py,pw;
       if(q>0){
-        Vec3 wp=c.pos+dir*(1/q);
-        Vec3 d=wp-p.pos;
-        float pw=-dot(d,p.back);
-        if(pw<=1e-4f){for(int k=0;k<3;k++)f.scratch[i*3+k]=cc[k];continue;}
+        Vec3 d=c.pos+dir*(1/q)-p.pos;
+        pw=-dot(d,p.back);
+        if(pw<=1e-4f){keep();continue;}
         px=(dot(d,p.right)*p.fx/pw*.5f+.5f)*W-.5f;py=(.5f-dot(d,p.up)*p.fy/pw*.5f)*H-.5f;
       }else{
-        float pw=-dot(dir,p.back);
-        if(pw<=1e-4f){for(int k=0;k<3;k++)f.scratch[i*3+k]=cc[k];continue;}
-        px=(dot(dir,p.right)*p.fx/pw*.5f+.5f)*W-.5f;py=(.5f-dot(dir,p.up)*p.fy/pw*.5f)*H-.5f;
+        float dw=-dot(dir,p.back);
+        if(dw<=1e-4f){keep();continue;}
+        pw=0;
+        px=(dot(dir,p.right)*p.fx/dw*.5f+.5f)*W-.5f;py=(.5f-dot(dir,p.up)*p.fy/dw*.5f)*H-.5f;
       }
-      if(px<0||py<0||px>W-1||py>H-1){for(int k=0;k<3;k++)f.scratch[i*3+k]=cc[k];continue;}
+      if(px<0||py<0||px>W-1||py>H-1){keep();continue;}
+      int xi=(int)px,yi=(int)py;
+      // Did the previous frame see this same surface here?
+      bool same=!f.dyn[i];
+      if(same){
+        int xr=std::min(W-1,(int)(px+.5f)),yr=std::min(H-1,(int)(py+.5f));
+        size_t h=(size_t)yr*W+xr;
+        float hw=f.histW[h];
+        same=!f.histDyn[h]&&(pw==0?hw==0:(hw>0&&std::fabs(hw-pw)<.02f*pw+.02f));
+      }
       // Catmull-Rom history fetch: bilinear would soften the picture a
       // little more on every frame while walking.
-      int xi=(int)px,yi=(int)py;
       float tx=px-xi,ty=py-yi;
       auto cr=[](float t,float* w){
         float t2=t*t,t3=t2*t;
@@ -657,14 +690,23 @@ static void resolveTemporal(Frame& f) {
         for(int k=0;k<3;k++){lo[k]=std::min(lo[k],v[k]);hi[k]=std::max(hi[k],v[k]);}
       }
       for(int k=0;k<3;k++){
-        float h=hs[k];
-        h=std::clamp(h,lo[k],hi[k]);
-        f.scratch[i*3+k]=cc[k]+(h-cc[k])*.86f;
+        float h=std::max(0.f,hs[k]);
+        if(same){
+          // Loose bound only, against Catmull-Rom overshoot at hard edges.
+          float r=hi[k]-lo[k];
+          h=std::clamp(h,lo[k]-r,hi[k]+r);
+          out[k]=cc[k]+(h-cc[k])*.94f;
+        }else{
+          h=std::clamp(h,lo[k],hi[k]);
+          out[k]=cc[k]+(h-cc[k])*.86f;
+        }
       }
     }
   });
   f.color.swap(f.scratch);
   f.history=f.color;
+  f.histW.swap(newW);
+  f.histDyn=f.dyn;
 }
 
 DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,bool train) {
@@ -683,10 +725,12 @@ DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,b
   if(f.taa){
     // Halton (2,3) sub-pixel offsets, in pixels.
     auto halton=[](unsigned i,unsigned b){float r=0,fr=1;while(i){fr/=b;r+=fr*(i%b);i/=b;}return r;};
-    unsigned n=f.frameNo%8+1;
+    unsigned n=f.frameNo%32+1;
     V.jx=halton(n,2)-.5f;V.jy=halton(n,3)-.5f;
   }
   f.cur={cam.pos,V.right,V.up,V.back,V.fx,V.fy,V.jx,V.jy,true};
+  if(f.era!=ei){f.prev.valid=false;f.era=ei;}
+  f.dyn.resize((size_t)f.w*f.h);
   // Frustum planes (inward normals through the eye).
   Vec3 planes[4]={
     normalize(V.fwd*(1/V.fx)+V.right),normalize(V.fwd*(1/V.fx)-V.right),
