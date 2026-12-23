@@ -640,8 +640,11 @@ static void resolveTemporal(Frame& f) {
       float q=f.depth[i];
       newW[i]=q>0?1/q:0;
       auto keep=[&]{out[0]=cc[0];out[1]=cc[1];out[2]=cc[2];};
-      // World point (or direction, for the sky) under this pixel's centre, unjittered.
-      float nx=(2*(x+.5f-c.jx)/W-1)/c.fx,ny=(1-2*(y+.5f-c.jy)/H)/c.fy;
+      // World point (or direction, for the sky) under this pixel's unjittered centre: the history
+      // is the average of the jittered samples, centred on the pixel. (Starting from the jittered
+      // sample point fetched the history half a pixel off, a different way each frame: the whole
+      // picture swam by the jitter and fine detail -- rails, wires, edges, signs -- flickered.)
+      float nx=(2*(x+.5f)/W-1)/c.fx,ny=(1-2*(y+.5f)/H)/c.fy;
       Vec3 dir=c.right*nx+c.up*ny-c.back;
       float px,py,pw;
       if(q>0){
@@ -660,10 +663,17 @@ static void resolveTemporal(Frame& f) {
       // Did the previous frame see this same surface here?
       bool same=!f.dyn[i];
       if(same){
+        // Any of the 3x3 history pixels around the reprojected point: with the sub-pixel jitter a
+        // rail or a wire a pixel wide lands on the neighbour as often as on the nearest pixel, and
+        // testing only that one threw its history away every other frame (it flickered).
         int xr=std::min(W-1,(int)(px+.5f)),yr=std::min(H-1,(int)(py+.5f));
-        size_t h=(size_t)yr*W+xr;
-        float hw=f.histW[h];
-        same=!f.histDyn[h]&&(pw==0?hw==0:(hw>0&&std::fabs(hw-pw)<.02f*pw+.02f));
+        same=false;
+        for(int dy=-1;dy<=1&&!same;dy++)for(int dx=-1;dx<=1&&!same;dx++){
+          int xx=std::clamp(xr+dx,0,W-1),yy=std::clamp(yr+dy,0,H-1);
+          size_t h=(size_t)yy*W+xx;
+          float hw=f.histW[h];
+          same=!f.histDyn[h]&&(pw==0?hw==0:(hw>0&&std::fabs(hw-pw)<.02f*pw+.02f));
+        }
       }
       // Catmull-Rom history fetch: bilinear would soften the picture a
       // little more on every frame while walking.

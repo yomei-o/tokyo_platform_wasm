@@ -57,6 +57,17 @@ int main(int argc,char** argv) {
   tp::DrawStats st;
   for(int k=0;k<3;k++)st=tp::render(scene,ei,cam,f,-20,true);
   tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);
+  if(getenv("FRAMES")){
+    // FRAMES=n: n more frames as the page draws them (TAA jitter), out_0.png .. out_<n-1>.png,
+    // to look for flicker between frames.
+    int n=atoi(getenv("FRAMES"));std::string base=argv[3];base=base.substr(0,base.rfind('.'));
+    for(int k=0;k<n;k++){
+      tp::render(scene,ei,cam,f,-20,true);tp::tonemap(scene,ei,f,scene.eras[ei].future?1.f:0.f);
+      std::vector<uint8_t> px((size_t)W*H*3);
+      for(size_t i=0;i<(size_t)W*H;i++){px[i*3]=f.rgba[i]&255;px[i*3+1]=(f.rgba[i]>>8)&255;px[i*3+2]=(f.rgba[i]>>16)&255;}
+      stbi_write_png((base+"_"+std::to_string(k)+".png").c_str(),W,H,3,px.data(),W*3);
+    }
+  }
   if(getenv("TP_JITTER")){
     // Walk forward slowly for 24 frames (30 fps) and diff the last two final
     // frames: what still flickers once the history has settled.
