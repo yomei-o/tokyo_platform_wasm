@@ -670,22 +670,35 @@ static void resolveTemporal(Frame& f) {
         pw=0;
         px=(dot(dir,p.right)*p.fx/dw*.5f+.5f)*W-.5f;py=(.5f-dot(dir,p.up)*p.fy/dw*.5f)*H-.5f;
       }
-      if(px<0||py<0||px>W-1||py>H-1){keep();continue;}
+      // Half a pixel of slack at the borders: with the camera still, the top row reprojects to
+      // py = -1e-6 or so, and dropping its history made the whole row blink.
+      if(px<-.5f||py<-.5f||px>W-.5f||py>H-.5f){keep();continue;}
+      px=std::clamp(px,0.f,(float)(W-1));py=std::clamp(py,0.f,(float)(H-1));
       int xi=(int)px,yi=(int)py;
       // Did the previous frame see this same surface here?
+      // How far the picture moved here since the last frame, in pixels.
+      float mx=px-x,my=py-y,motion=std::sqrt(mx*mx+my*my);
+      float moving=std::clamp((motion-.25f)*2.f,0.f,1.f);
       bool same=!f.dyn[i];
       if(same){
         // Any of the 3x3 history pixels around the reprojected point: with the sub-pixel jitter a
         // rail or a wire a pixel wide lands on the neighbour as often as on the nearest pixel, and
         // testing only that one threw its history away every other frame (it flickered).
         int xr=std::min(W-1,(int)(px+.5f)),yr=std::min(H-1,(int)(py+.5f));
-        same=false;
-        for(int dy=-1;dy<=1&&!same;dy++)for(int dx=-1;dx<=1&&!same;dx++){
+        bool depthOk=false,train=false;
+        for(int dy=-1;dy<=1;dy++)for(int dx=-1;dx<=1;dx++){
           int xx=std::clamp(xr+dx,0,W-1),yy=std::clamp(yr+dy,0,H-1);
           size_t h=(size_t)yy*W+xx;
           float hw=f.histW[h];
-          same=!f.histDyn[h]&&(pw==0?hw==0:(hw>0&&std::fabs(hw-pw)<.02f*pw+.02f));
+          train|=f.histDyn[h]!=0;
+          depthOk|=!f.histDyn[h]&&(pw==0?hw==0:(hw>0&&std::fabs(hw-pw)<.02f*pw+.02f));
         }
+        // Standing still (the breathing sway moves the picture by a twentieth of a pixel a frame)
+        // nothing can be uncovered, so the history here is this same spot whatever depth the
+        // last jittered sample happened to hit. Fine structure seen edge-on -- the purlins under
+        // the far platform roof, a grazing roof face -- samples a different member at a
+        // different depth on every frame, failed the depth test and blinked.
+        same=depthOk||(motion<.2f&&!train);
       }
       // Catmull-Rom history fetch: bilinear would soften the picture a
       // little more on every frame while walking.
@@ -696,6 +709,7 @@ static void resolveTemporal(Frame& f) {
       };
       float wx[4],wy[4];cr(tx,wx);cr(ty,wy);
       float hs[3]={0,0,0};
+      float hlo[3]={1e30f,1e30f,1e30f},hhi[3]={-1e30f,-1e30f,-1e30f};   // the 2x2 nearest taps
       for(int j=0;j<4;j++){
         int yy=std::clamp(yi-1+j,0,H-1);
         for(int k2=0;k2<4;k2++){
@@ -703,6 +717,8 @@ static void resolveTemporal(Frame& f) {
           const float* hv=&f.history[((size_t)yy*W+xx)*3];
           float wgt=wx[k2]*wy[j];
           hs[0]+=hv[0]*wgt;hs[1]+=hv[1]*wgt;hs[2]+=hv[2]*wgt;
+          if((j==1||j==2)&&(k2==1||k2==2))
+            for(int k=0;k<3;k++){hlo[k]=std::min(hlo[k],hv[k]);hhi[k]=std::max(hhi[k],hv[k]);}
         }
       }
       float lo[3]={1e30f,1e30f,1e30f},hi[3]={-1e30f,-1e30f,-1e30f};
@@ -714,9 +730,18 @@ static void resolveTemporal(Frame& f) {
       for(int k=0;k<3;k++){
         float h=std::max(0.f,hs[k]);
         if(same){
-          // Loose bound only, against Catmull-Rom overshoot at hard edges.
+          // Same surface. Bound the history by the four history pixels it was interpolated from
+          // (against Catmull-Rom overshoot) and, once the picture moves by more than about half a
+          // pixel (walking, looking around), also loosely by this frame's 3x3 neighbourhood so
+          // nothing trails. Standing still (the breathing sway is a fraction of a pixel) the
+          // neighbourhood bound is left out: the lighting does not depend on the view (baked into
+          // the vertices, plus the static sun shadow), so the history stays valid, and the bound
+          // threw it away wherever a whole patch changed at once with the jitter -- two faces
+          // meeting at almost the same depth, sub-pixel rafters, a grazing roof face. Those
+          // patches blinked between the two colours.
+          h=std::clamp(h,hlo[k],hhi[k]);
           float r=hi[k]-lo[k];
-          h=std::clamp(h,lo[k]-r,hi[k]+r);
+          h+=(std::clamp(h,lo[k]-r,hi[k]+r)-h)*moving;
           out[k]=cc[k]+(h-cc[k])*.94f;
         }else{
           h=std::clamp(h,lo[k],hi[k]);
