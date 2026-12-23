@@ -160,7 +160,9 @@ function run(M:any){
 
   const start=()=>{
     document.body.classList.remove('help')
-    view.requestPointerLock?.()
+    // Chrome returns a promise that rejects when the lock is refused (too soon
+    // after Esc, or a headless page): not an error worth reporting.
+    ;(view.requestPointerLock?.() as any)?.catch?.(()=>{})
   }
   view.addEventListener('click',start)
   $('help').addEventListener('click',start)
