@@ -558,37 +558,50 @@ class Pool {
   int threads() const { return (int)workers.size()+1; }
   void run(int n,const std::function<void(int)>& f){
     if(workers.empty()||n<=1){for(int i=0;i<n;i++)f(i);return;}
+    // Each run has its own batch (job, counter, pending), held by every worker that takes
+    // part. With one shared counter a worker still leaving the last run could take an index
+    // of this one against the old count, run an item twice and bring pending to 0 early:
+    // run() then returned while items were still running on the caller's dead stack frame.
+    // (Bands, the TAA resolve and the tone map all use different item counts.)
+    auto bt=std::make_shared<Batch>();
+    bt->job=&f;bt->count=n;bt->pending=n;
     {
       std::lock_guard<std::mutex> l(m);
-      job=&f;count=n;next=0;pending=n;gen++;
+      cur=bt;gen++;
     }
     wake.notify_all();
-    work();
+    work(*bt);
     std::unique_lock<std::mutex> l(m);
-    done.wait(l,[&]{return pending==0;});
-    job=nullptr;
+    done.wait(l,[&]{return bt->pending==0;});
+    cur.reset();
   }
   ~Pool(){stop();}
  private:
-  void work(){
+  struct Batch{
+    const std::function<void(int)>* job=nullptr;
+    int count=0,pending=0;          // pending: under m
+    std::atomic<int> next{0};
+  };
+  void work(Batch& bt){
     for(;;){
-      int i=next.fetch_add(1);
-      if(i>=count)break;
-      (*job)(i);
+      int i=bt.next.fetch_add(1);
+      if(i>=bt.count)break;
+      (*bt.job)(i);
       std::lock_guard<std::mutex> l(m);
-      if(--pending==0)done.notify_all();
+      if(--bt.pending==0)done.notify_all();
     }
   }
   void loop(){
     int seen=0;
     for(;;){
+      std::shared_ptr<Batch> bt;
       {
         std::unique_lock<std::mutex> l(m);
         wake.wait(l,[&]{return quit||gen!=seen;});
         if(quit)return;
-        seen=gen;
+        seen=gen;bt=cur;
       }
-      work();
+      if(bt)work(*bt);
     }
   }
   void stop(){
@@ -601,9 +614,8 @@ class Pool {
   std::vector<std::thread> workers;
   std::mutex m;
   std::condition_variable wake,done;
-  const std::function<void(int)>* job=nullptr;
-  int count=0,pending=0,gen=0;
-  std::atomic<int> next{0};
+  std::shared_ptr<Batch> cur;
+  int gen=0;
   bool quit=false;
 };
 Pool g_pool;
