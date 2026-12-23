@@ -638,10 +638,12 @@ static void resolveTemporal(Frame& f) {
     f.histW.resize((size_t)W*H);
     for(size_t i=0;i<(size_t)W*H;i++)f.histW[i]=f.depth[i]>0?1/f.depth[i]:0;
     f.histDyn=f.dyn;
+    f.histN.assign((size_t)W*H,1);
     return;
   }
   f.scratch.resize(n);
   std::vector<float> newW((size_t)W*H);
+  std::vector<uint8_t> newN((size_t)W*H,1);
   const Frame::View& c=f.cur;const Frame::View& p=f.prev;
   int nb=std::min(H,g_pool.threads()*2);
   g_pool.run(nb,[&](int b){
@@ -700,6 +702,19 @@ static void resolveTemporal(Frame& f) {
         // different depth on every frame, failed the depth test and blinked.
         same=depthOk||(motion<.2f&&!train);
       }
+      // History weight. Walking or looking around: a fixed 0.94 as before. Standing still: a
+      // running average of the frames seen so far, up to 32 (one whole jitter cycle), so a
+      // sub-pixel wire or edge that one sample in many hits settles instead of jumping by a
+      // sixteenth of its contrast each time (never below 0.94, so it settles as fast as before).
+      float keepW=.86f;
+      if(same){
+        if(motion<.2f){
+          int xr=std::min(W-1,(int)(px+.5f)),yr=std::min(H-1,(int)(py+.5f));
+          int n=std::min(31,(int)f.histN[(size_t)yr*W+xr]);
+          keepW=std::max(.94f,n/(n+1.f));
+          newN[i]=(uint8_t)(n+1);
+        }else{keepW=.94f;newN[i]=16;}
+      }
       // Catmull-Rom history fetch: bilinear would soften the picture a
       // little more on every frame while walking.
       float tx=px-xi,ty=py-yi;
@@ -742,7 +757,7 @@ static void resolveTemporal(Frame& f) {
           h=std::clamp(h,hlo[k],hhi[k]);
           float r=hi[k]-lo[k];
           h+=(std::clamp(h,lo[k]-r,hi[k]+r)-h)*moving;
-          out[k]=cc[k]+(h-cc[k])*.94f;
+          out[k]=cc[k]+(h-cc[k])*keepW;
         }else{
           h=std::clamp(h,lo[k],hi[k]);
           out[k]=cc[k]+(h-cc[k])*.86f;
@@ -754,6 +769,7 @@ static void resolveTemporal(Frame& f) {
   f.history=f.color;
   f.histW.swap(newW);
   f.histDyn=f.dyn;
+  f.histN.swap(newN);
 }
 
 DrawStats render(const Scene& s,int ei,const Camera& cam,Frame& f,float trainZ,bool train) {

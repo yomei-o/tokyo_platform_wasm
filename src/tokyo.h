@@ -159,6 +159,7 @@ struct Frame {
   bool taa=true;
   std::vector<float> history,scratch,histW;   // histW: view depth of the history, 0 = sky
   std::vector<uint8_t> dyn,histDyn;            // pixel shows the moving train
+  std::vector<uint8_t> histN;                  // frames averaged into the history (standing still)
   int era=-1;
   struct View { Vec3 pos,right,up,back; float fx=1,fy=1,jx=0,jy=0; bool valid=false; } cur,prev;
   unsigned frameNo=0;
